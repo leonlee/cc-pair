@@ -590,13 +590,14 @@ pair send request --as claude --evidence - <<'EOF'
 EOF
 ```
 
-`pair test` runs the command through the platform shell and exits with its status. It records the
-command, its directory, exit status and time, and a fingerprint of the files Git shows: HEAD, plus
-every changed or untracked file that isn't ignored, with its bytes and exec bit. `--evidence` on
-`pair send request` or `pair send response` attaches, per command, the latest run that started from
-the checkout as it is now. With none, the send fails and nothing is sent; without `--evidence`,
-nothing changes. When the reviewer's `pair wait` delivers the message, pair checks the checkout
-again:
+`pair test` runs the command through the platform shell and exits with the status the shell
+returns: for `npm test | tail -5` that's tail's, so don't pipe a check or add `|| true`. It records
+the command, its directory, exit status and time, and a fingerprint of the files Git shows: HEAD,
+plus every changed or untracked file that isn't ignored, with its bytes and exec bit. `--evidence`
+on `pair send request` or `pair send response` attaches, per command, the latest run that started
+from the checkout as it is now: at most 10, failures first. With none, the send fails and nothing
+is sent; without `--evidence`, nothing changes. When the reviewer's `pair wait` delivers the
+message, pair checks the checkout again:
 
 ```
 == evidence recorded by pair test · Git-visible files match the checkout now ==
@@ -608,11 +609,11 @@ The reviewer may credit a check whose files match, unless what it's checking dep
 fingerprint doesn't cover: ignored files (build output, dependencies), changes Git doesn't show
 (line endings it normalizes, modes with `core.fileMode` off, filtered files), the toolchain and the
 sandbox. It says which checks it credited and which it ran. Evidence from before a change, from a
-run that changed files, or that pair can't check again counts only as the author's claim. Without a
-commit, with a submodule, or with assume-unchanged or skip-worktree files, pair runs the command but
-doesn't record it. The attached command is
-copied into the thread, so keep secrets out of it. An older pair on the reviewer's side delivers the
-message without its evidence. Windows should work but isn't tested yet.
+run that changed files, or that pair can't check again counts only as the author's claim, and so
+does a command whose status a pipe or `||` decides. Without a commit, with a submodule, or with
+assume-unchanged or skip-worktree files, pair runs the command but doesn't record it. The attached
+command is copied into the thread, so keep secrets out of it. An older pair on the reviewer's side
+delivers the message without its evidence. Windows should work but isn't tested yet.
 
 <a id="5-worktrees"></a>
 <a id="52-worktrees"></a>

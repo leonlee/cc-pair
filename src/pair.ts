@@ -56,7 +56,7 @@ const PACKAGE: { name: string; version: string } = JSON.parse(readFileSync(join(
 // Which pair wrote an instruction file, so an older pair never rolls back what a newer one wrote.
 const STAMP = /<!-- pair (\S+) -->\n/;
 // Commands that refresh stale instructions. Not status (a read-only diagnosis) or mcp (unsandboxed, so it only reads).
-const REFRESHING_COMMANDS = ["send", "wait", "history", "clean", "register", "unregister"];
+const REFRESHING_COMMANDS = ["send", "wait", "history", "clean", "register", "unregister", "test"];
 // A managed reviewer handles one round. Cleanup, setup and lifecycle commands stay the user's.
 const REVIEWER_COMMANDS = ["wait", "send", "status", "history"];
 const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
@@ -781,7 +781,7 @@ async function wait(channel: string, root: string, me: Agent, timeoutSeconds: nu
 const EVIDENCE_DIR = "evidence"; // pair test's records, which pair send --evidence attaches
 const EVIDENCE_FILE = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6}\.json$/;
 const EVIDENCE_KEEP = 50; // records kept per channel, newest
-const EVIDENCE_ROWS = 10; // runs one message carries at most, newest first
+const EVIDENCE_ROWS = 10; // runs one message carries at most
 const FINGERPRINT_BYTES = 256 * 1024 * 1024; // changed and untracked bytes a fingerprint hashes at most
 
 /** A worktree's Git-visible inputs, or why pair can't fingerprint them. */
@@ -821,8 +821,9 @@ function splitNul(bytes: Buffer): Buffer[] {
  * A digest of what Git shows of a worktree: HEAD, and the kind, exec bit and bytes of every path that differs from
  * HEAD or is untracked and not ignored, paths and link targets as raw bytes. Not covered: ignored files, changes Git
  * doesn't show (line endings it normalizes, modes with core.fileMode off, filtered files), the index, dependencies
- * and the environment. Unavailable without a commit, with a submodule, with assume-unchanged or skip-worktree
- * files, with a nested repository, or past FINGERPRINT_BYTES.
+ * and the environment, nor pair's own untracked files, which a PAIR_HOME or XDG_STATE_HOME inside the worktree
+ * puts there. Unavailable without a commit, with a submodule, with assume-unchanged or skip-worktree files, with a
+ * nested repository, or past FINGERPRINT_BYTES.
  */
 function fingerprint(root: string): Fingerprint {
   const options = { cwd: root, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024 * 1024 };
@@ -835,6 +836,35 @@ function fingerprint(root: string): Fingerprint {
     return unavailable("this worktree has no commit yet, or isn't a git repository");
   }
   const listed = new Map<string, Buffer>(); // by the path's bytes
+  // pair writes this worktree's channel and its state directory (the auto session's too) as it runs, so their
+  // untracked files are left out. Matched by file identity: Git may spell a directory differently (case, Unicode
+  // normalization) from the configured path. Tracked changes always count.
+  // ponytail: this worktree's directories only; another worktree's in a shared PAIR_HOME or XDG_STATE_HOME here, and
+  // the state home's latest.json and .pruning, still count. Add them if anyone keeps those homes in a checkout.
+  const identity = (dir: string | Buffer): string | undefined => {
+    try {
+      const stats = statSync(dir, { throwIfNoEntry: false, bigint: true });
+      return stats?.isDirectory() ? `${stats.dev}:${stats.ino}` : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const ownDirs = new Set([channelDir(root), stateDir(channelDir(root))].map(identity).filter((id): id is string => id !== undefined));
+  const ownByDir = new Map<string, boolean>(); // by the directory's bytes
+  const owned = (path: Buffer): boolean => {
+    for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
+      const dir = path.subarray(0, end);
+      const key = dir.toString("hex");
+      if (!ownByDir.has(key)) {
+        const id = identity(Buffer.concat([Buffer.from(`${root}${sep}`), dir]));
+        ownByDir.set(key, id !== undefined && ownDirs.has(id));
+      }
+      if (ownByDir.get(key)) {
+        return true;
+      }
+    }
+    return false;
+  };
   try {
     // Each entry is "TAG MODE OBJECT STAGE\tPATH". A lowercase tag is assume-unchanged, S skip-worktree, mode
     // 160000 a submodule: Git doesn't show changes to the first two, and a submodule can change (or be deinitialized)
@@ -849,7 +879,7 @@ function fingerprint(root: string): Fingerprint {
     }
     for (const path of [
       ...git(["diff", "HEAD", "--name-only", "-z", "--no-renames"]),
-      ...git(["ls-files", "--others", "--exclude-standard", "-z"]),
+      ...git(["ls-files", "--others", "--exclude-standard", "-z"]).filter((untracked) => !owned(untracked)),
     ]) {
       listed.set(path.toString("hex"), path);
     }
@@ -892,7 +922,7 @@ function isRunRecord(value: unknown): value is RunRecord {
   }
   const record = value as Record<string, unknown>;
   return typeof record.command === "string" && typeof record.cwd === "string" && Number.isInteger(record.exit)
-    && typeof record.startedAt === "string" && !Number.isNaN(Date.parse(record.startedAt))
+    && typeof record.startedAt === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(record.startedAt)
     && typeof record.durationMs === "number" && Number.isFinite(record.durationMs)
     && typeof record.before === "string" && DIGEST.test(record.before)
     && typeof record.after === "string" && (record.after === "" || DIGEST.test(record.after));
@@ -973,8 +1003,8 @@ function testAndRecord(channel: string, root: string, command: string): number {
     };
     channelAccess(channel, () => recordRun(channel, record));
     recordWorktree(channel, root);
-    note(record.after === record.before
-      ? `recorded exit ${exit} for this checkout's Git-visible files; pair send --evidence attaches it`
+    note(after.kind !== "ok" ? `recorded, but pair couldn't check the files after it ran (${after.reason}), so it isn't evidence for them`
+      : after.digest === before.digest ? `recorded exit ${exit} for this checkout's Git-visible files; pair send --evidence attaches it`
       : "recorded, but Git-visible files changed while it ran, so it isn't evidence for them: run it again");
   } catch (error) {
     note(`warning: couldn't record the result as evidence: ${errorMessage(error)}`);
@@ -982,8 +1012,11 @@ function testAndRecord(channel: string, root: string, command: string): number {
   return exit;
 }
 
-/** For pair send --evidence: per directory and command, the latest run that started from the checkout as it is now. */
-function evidenceToAttach(channel: string, root: string): AttachedEvidence {
+/**
+ * For pair send --evidence: per directory and command, the latest run that started from the checkout as it is now.
+ * Past EVIDENCE_ROWS, runs that don't count as a pass go first, then the newest; omitted says how many were left out.
+ */
+function evidenceToAttach(channel: string, root: string): { evidence: AttachedEvidence; omitted: number } {
   const current = fingerprint(root);
   if (current.kind !== "ok") {
     throw new PairError(`can't attach evidence: ${current.reason}. Send without --evidence`);
@@ -995,11 +1028,13 @@ function evidenceToAttach(channel: string, root: string): AttachedEvidence {
       latest.set(JSON.stringify([run.cwd, run.command]), run);
     }
   }
-  const records = [...latest.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, EVIDENCE_ROWS);
-  if (records.length === 0) {
+  const passed = (run: RunRecord): number => (run.exit === 0 && run.after === run.before ? 1 : 0);
+  const runs = [...latest.values()].sort((a, b) => passed(a) - passed(b) || b.startedAt.localeCompare(a.startedAt));
+  if (runs.length === 0) {
     throw new PairError("no pair test run started from this checkout's Git-visible files: run your checks with pair test, then send again, or send without --evidence");
   }
-  return { kind: "records", fingerprint: current.digest, records };
+  const records = runs.slice(0, EVIDENCE_ROWS);
+  return { evidence: { kind: "records", fingerprint: current.digest, records }, omitted: runs.length - records.length };
 }
 
 function parseEvidence(text: string): AttachedEvidence {
@@ -1032,7 +1067,9 @@ function evidenceLines(evidence: AttachedEvidence | undefined, root: string): st
     : now.digest === evidence.fingerprint ? "Git-visible files match the checkout now"
     : "the checkout changed since it was sent, so treat it as stale";
   return [`== evidence recorded by pair test · ${state} ==`, ...evidence.records.map((run) => {
-    const changed = run.after === run.before ? "" : " · Git-visible files changed while it ran, so it doesn't count";
+    const changed = run.after === run.before ? ""
+      : run.after === "" ? " · pair couldn't check the files after it ran, so it doesn't count"
+      : " · Git-visible files changed while it ran, so it doesn't count";
     return `- exit ${run.exit}: ${oneLine(run.command)} (in ${run.cwd ? oneLine(run.cwd) : "the worktree root"}, took ${duration(run.durationMs)}, at ${run.startedAt})${changed}`;
   })];
 }
@@ -3267,13 +3304,15 @@ must complete it. In auto mode, request and response wait for the managed reply 
 Run a check, such as a build or tests, and record its result so pair send --evidence can attach it.
 The command runs through the platform shell in this directory, as you'd type it. Pass it as one
 quoted argument, as in pair test 'npm test -- --grep x'. Its output is shown as usual and pair test
-exits with its status.
+exits with its status. That's the status the shell returns, so don't pipe the check or add
+|| true: for 'npm test | tail -5', it's tail's.
 
 pair records the command, its directory, exit status and time, and a fingerprint of the files Git
 shows: HEAD, plus every changed or untracked file that isn't ignored. A send with --evidence
 attaches, per command, the latest run that started from the checkout as it is now, so change a file
-and the earlier runs no longer count. When the reviewer's pair wait delivers the message, pair
-checks the checkout again and says whether it still matches.
+and the earlier runs no longer count. A message carries at most 10, failures first. When the
+reviewer's pair wait delivers the message, pair checks the checkout again and says whether it still
+matches.
 
 Not covered: ignored files (such as build output and dependencies), changes Git doesn't show (line
 endings it normalizes, modes with core.fileMode off, filtered files), the toolchain and the sandbox.
@@ -3703,9 +3742,13 @@ async function main(argv: string[]): Promise<number> {
         const partner = partnerFor(me, type);
         // Judged before sending: a waiter here may take the request and leave at once.
         const misdirected = type === "request" && !process.env.PAIR_AUTO_ROLE ? elsewhereWarning(root, channel, partner) : undefined;
-        const evidence = values.evidence ? channelAccess(channel, () => evidenceToAttach(channel, root)) : undefined;
-        console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, evidence))}`);
-        if (evidence?.kind === "records") console.log(`attached: evidence from ${evidence.records.length} pair test ${evidence.records.length === 1 ? "run" : "runs"}`);
+        const attach = values.evidence ? channelAccess(channel, () => evidenceToAttach(channel, root)) : undefined;
+        console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, attach?.evidence))}`);
+        if (attach?.evidence.kind === "records") {
+          const count = attach.evidence.records.length;
+          const left = attach.omitted ? ` (${attach.omitted} more left out: a message carries at most ${EVIDENCE_ROWS}, failures first)` : "";
+          console.log(`attached: evidence from ${count} pair test ${count === 1 ? "run" : "runs"}${left}`);
+        }
         recordWorktree(channel, root);
         if (misdirected) console.error(forTerminal(misdirected, process.stderr));
         if (type !== "review" && await managedReview(me) && !(await wait(channel, root, me, 1, sessionLane(me)))) {

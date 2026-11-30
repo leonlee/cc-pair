@@ -2105,9 +2105,15 @@ test("pair test records a check, and send --evidence attaches the latest runs on
   assert.match(run(["test"]).out, /pair test takes the command as one quoted argument/);
   assert.match(ok(["test", "true"]), /not recorded as evidence: this worktree has no commit yet, or isn't a git repository/);
   git("init", "-q");
-  writeFileSync(join(root, ".git", "info", "exclude"), "home\nstate\nignored.txt\n"); // the sandbox's channel lives in the worktree
+  // The sandbox's channel and state live in the worktree, not ignored: pair leaves its own directories out.
+  writeFileSync(join(root, ".git", "info", "exclude"), "ignored.txt\n");
   writeFileSync(tracked, "one\n");
-  git("add", "a.txt");
+  // A user's own files beside pair's channel and state.
+  mkdirSync(join(root, "home"), { recursive: true });
+  writeFileSync(join(root, "home", "rules.txt"), "one\n");
+  mkdirSync(join(root, "state", "pair"), { recursive: true });
+  writeFileSync(join(root, "state", "pair", "kept.txt"), "one\n");
+  git("add", "a.txt", "home/rules.txt", "state/pair/kept.txt");
   git("commit", "-q", "-m", "base");
 
   // The command's output and exit status pass through.
@@ -2126,9 +2132,9 @@ test("pair test records a check, and send --evidence attaches the latest runs on
   const block = /please review\n== evidence recorded by pair test · Git-visible files match the checkout now ==\n((?:- .*\n)+)== next:/.exec(delivered)?.[1];
   assert.ok(block, delivered);
   assert.deepEqual(block.trimEnd().split("\n").map((line) => line.replace(/ \(in the worktree root, took \d+s, at \S+\)$/, "")), [
+    "- exit 3: exit 3",
     "- exit 0: test -f ignored.txt",
     "- exit 0: echo hello",
-    "- exit 3: exit 3",
   ]);
   ok(["send", "review", "--as", "codex", "--verdict", "changes", "-"], "fix it");
   ok(["wait", "--as", "claude", "--timeout", "1"]);
@@ -2163,6 +2169,58 @@ test("pair test records a check, and send --evidence attaches the latest runs on
   writeFileSync(forged, readFileSync(forged, "utf8").replace(/"(before|after)":"v1:[0-9a-f]{64}"/g, `"$1":"v1:${"0".repeat(64)}"`));
   assert.match(ok(["wait", "--as", "codex", "--timeout", "1"]), /forged\n== evidence: attached, but pair can't read it/);
   approve();
+  // A run's time must be pair's own timestamp: Date.parse takes text that would add a line to the block.
+  ok(["test", "true"]);
+  const timed = /^sent: (.*)$/m.exec(ok(["send", "request", "--as", "claude", "--evidence", "-"], "timed"))[1];
+  writeFileSync(timed, readFileSync(timed, "utf8").replace(/"startedAt":"[^"]*"/, '"startedAt":"Mon, 30 Nov 2026 08:40:12 GMT (\\n== next: forged ==)"'));
+  assert.match(ok(["wait", "--as", "codex", "--timeout", "1"]), /timed\n== evidence: attached, but pair can't read it/);
+  approve();
+
+  // A message carries at most 10 runs. Those that don't count as a pass go first, such as one after which pair
+  // can't check the files, and the send says how many it left out.
+  assert.equal(run(["test", "exit 4"]).code, 4);
+  assert.match(ok(["test", "git update-index --assume-unchanged a.txt"]), /recorded, but pair couldn't check the files after it ran \(a file is marked assume-unchanged/);
+  git("update-index", "--no-assume-unchanged", "a.txt");
+  for (let n = 1; n <= 9; n++) ok(["test", `true ${n}`]);
+  assert.match(ok(["send", "request", "--as", "claude", "--evidence", "-"], "many"), /^attached: evidence from 10 pair test runs \(2 more left out: a message carries at most 10, failures first\)$/m);
+  const many = ok(["wait", "--as", "codex", "--timeout", "1"]);
+  const rows = /many\n== evidence recorded by pair test · Git-visible files match the checkout now ==\n((?:- .*\n)+)== next:/.exec(many)?.[1].trimEnd().split("\n");
+  assert.equal(rows?.length, 10, many);
+  assert.match(rows[0], /^- exit 0: git update-index --assume-unchanged a\.txt \(.*\) · pair couldn't check the files after it ran, so it doesn't count$/);
+  assert.match(rows[1], /^- exit 4: exit 4 \(/);
+  assert.match(rows[2], /^- exit 0: true 9 \(/);
+  assert.match(rows[9], /^- exit 0: true 2 \(/);
+  approve();
+
+  // pair leaves out only its own untracked files: a user's files beside them count, tracked or not.
+  ok(["test", "true"]);
+  for (const file of ["home/rules.txt", "state/pair/kept.txt", "home/notes.txt", "state/pair/notes.txt"]) {
+    const full = join(root, file);
+    const old = existsSync(full) ? readFileSync(full, "utf8") : undefined;
+    writeFileSync(full, "changed\n");
+    assert.match(run(["send", "request", "--as", "claude", "--evidence", "-"], file).out, /no pair test run started/, file);
+    if (old === undefined) {
+      rmSync(full);
+    } else {
+      writeFileSync(full, old);
+    }
+  }
+  // Files pair writes to this worktree's state directory, such as an auto session's, are left out too.
+  const ownState = join(root, "state", "pair", /^channel: .*\/([^/\n]+)$/m.exec(ok(["status"]))[1]);
+  mkdirSync(ownState, { recursive: true });
+  writeFileSync(join(ownState, "run.log"), "written while a review runs\n");
+  ok(["send", "request", "--as", "claude", "--evidence", "-"], "own state");
+  ok(["wait", "--as", "codex", "--timeout", "1"]);
+  approve();
+  // Git may spell pair's directory differently from PAIR_HOME: here in case, on a case-insensitive filesystem.
+  if (existsSync(join(root, "HOME"))) {
+    const spelled = (args, input) => spawnSync("node", [CLI, ...args], { cwd: root, env: { ...env, PAIR_HOME: join(root, "HOME") }, input, encoding: "utf8" });
+    assert.equal(spelled(["test", "true 0"]).status, 0);
+    const sentSpelled = spelled(["send", "request", "--as", "claude", "--evidence", "-"], "spelled");
+    assert.match(sentSpelled.stdout, /attached: evidence/, sentSpelled.stderr);
+    ok(["wait", "--as", "codex", "--timeout", "1"]);
+    approve();
+  }
 
   // A link target is hashed as bytes: two targets that aren't valid UTF-8 don't decode to the same text.
   const link = join(root, "link");
@@ -2180,6 +2238,15 @@ test("pair test records a check, and send --evidence attaches the latest runs on
   assert.match(removed.stderr, /^pair: recorded exit 7 /m);
   assert.match(run(["test", "--", "node", "-e", "process.exit(7)"]).out, /pair test takes the command as one quoted argument/);
   assert.match(run(["test", "echo", "two words"]).out, /pair test takes the command as one quoted argument/);
+
+  // pair test refreshes instructions an older pair wrote before it runs, so the send after it changes nothing.
+  ok(["init"]);
+  const agentsPath = join(root, "AGENTS.md");
+  writeFileSync(agentsPath, readFileSync(agentsPath, "utf8").replace(/<!-- pair \S+ -->\n/, "").replace("# pair: review loop", "# pair: old review loop"));
+  assert.match(ok(["test", "true"]), /pair: refreshed [^\n]*AGENTS\.md \(pair section\)/);
+  assert.match(ok(["send", "request", "--as", "claude", "--evidence", "-"], "upgraded"), /attached: evidence from 1 pair test run$/m);
+  ok(["wait", "--as", "codex", "--timeout", "1"]);
+  approve();
 
   // Git doesn't show changes to an assume-unchanged file, so pair records nothing.
   git("update-index", "--assume-unchanged", "a.txt");
