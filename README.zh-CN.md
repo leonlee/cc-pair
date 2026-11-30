@@ -364,7 +364,7 @@ pair reset --as claude    # 只重置 claude 发起的方向
 
 ### 9.3. 卸载
 
-在每个 worktree 里运行 `pair uninit`（加 `--purge` 同时删除消息历史和自动模式的状态），然后：
+在每个 worktree 里运行 `pair uninit`（加 `--purge` 同时删除消息历史和自动模式的状态）。如果仓库提交了 pair 的 skill 或 `AGENTS.md` 中的 pair 段落，之后 git status 会显示这些文件有改动，uninit 也会提示。请检查 diff，只暂存你打算提交的改动；运行 `pair init` 可以恢复 pair。然后：
 
 ```sh
 codex mcp remove pair

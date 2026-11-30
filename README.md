@@ -735,7 +735,9 @@ Run `pair uninit` in each worktree. It removes the skill (unless edited), the pa
 command to delete message history. `pair uninit --purge` also deletes the channel (message
 history) and auto mode's state (the resume record and log), so the next `pair start` there begins
 fresh. It is refused while an auto session runs in or serves the worktree; stop any other agents
-using the channel first. Then:
+using the channel first. If the repository tracks pair's skill or `AGENTS.md` section, git status
+shows changes to those files afterwards, and uninit says so. Check the diff and stage only the
+changes you mean to commit; `pair init` puts pair back. Then:
 
 ```sh
 codex mcp remove pair

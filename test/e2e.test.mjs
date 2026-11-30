@@ -1246,6 +1246,7 @@ test("uninit removes what init wrote, even from an older version, and keeps ever
   assert.match(out, /removed: the codex session registration/);
   assert.match(out, /kept: message history\. To delete it: pair uninit --purge, or rm -rf '/);
   assert.match(out, /codex mcp remove pair/);
+  assert.doesNotMatch(out, /The repository tracks/, "not a repository");
   assert.equal(readFileSync(agents, "utf8"), "# My rules\n\nBe kind.\n", "the user's own text is untouched");
   assert.equal(existsSync(join(root, ".claude")), false, "directories init created are gone once empty");
   assert.match(ok(["status"]), /codex notifications: no session registered/);
@@ -1266,6 +1267,73 @@ test("uninit removes what init wrote, even from an older version, and keeps ever
   writeFileSync(skill, `${readFileSync(join(import.meta.dirname, "fixtures", "skill-0.1.x.md"), "utf8")}\nMy extra rule.\n`);
   assert.match(ok(["uninit"]), /kept: .*SKILL\.md \(it isn't a file pair init wrote/);
   assert.match(readFileSync(skill, "utf8"), /My extra rule\./);
+});
+
+test("uninit says when git shows its removal of tracked pair instructions, naming the file it's in", () => {
+  const { root, ok } = sandbox();
+  const git = (...args) => {
+    const result = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: root, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const agents = join(root, "AGENTS.md");
+  const note = /Git tracks (.*), so git status shows changes to them after uninit\. Check the diff and stage only the changes you mean to commit\. To put pair back, run `pair init`\./;
+  git("init", "-q");
+  writeFileSync(agents, "# My rules\n");
+  ok(["init"]);
+  assert.doesNotMatch(ok(["uninit"]), note, "untracked files");
+
+  // Tracked without pair, plus an unstaged edit of the user's: what git shows afterwards is only that edit.
+  git("add", "AGENTS.md");
+  git("commit", "-q", "-m", "rules");
+  writeFileSync(agents, "# My rules\nA personal rule.\n");
+  ok(["init"]);
+  assert.doesNotMatch(ok(["uninit"]), note, "pair was never in git");
+  const diff = git("diff");
+  assert.match(diff, /^\+A personal rule\.$/m);
+  assert.doesNotMatch(diff, /pair:start/);
+  git("checkout", "--", "AGENTS.md");
+
+  // The user's own skill at pair's path, which init replaced: git then shows that skill's removal, not pair's.
+  const skill = join(root, ".claude", "skills", "pair", "SKILL.md");
+  const own = "---\nname: pair\n---\nMy own pairing workflow.\n";
+  mkdirSync(dirname(skill), { recursive: true });
+  writeFileSync(skill, own);
+  git("add", "--force", ".claude"); // a global gitignore may skip .claude
+  git("commit", "-q", "-m", "my skill");
+  ok(["init"]);
+  assert.notEqual(readFileSync(skill, "utf8"), own, "init replaced it");
+  const removedOwn = ok(["uninit"]);
+  assert.match(removedOwn, /removed: .*SKILL\.md/);
+  assert.doesNotMatch(removedOwn, note, "the user's skill was in git, not pair's");
+  git("checkout", "--", ".claude");
+
+  ok(["init"]);
+  git("add", "--force", "AGENTS.md", ".claude"); // a global gitignore may skip .claude
+  git("commit", "-q", "-m", "pair config");
+  assert.equal(note.exec(ok(["uninit"]))?.[1], ".claude/skills/pair/SKILL.md and AGENTS.md");
+  ok(["init"]);
+  assert.equal(git("status", "--porcelain", "--untracked-files=no"), "", "pair init puts back what uninit took");
+
+  // A committed pair skill with the user's own rule added keeps pair's stamp: the note says to check the diff
+  // and stage only what you mean to, since committing the deletion would delete that rule too.
+  writeFileSync(skill, `${readFileSync(skill, "utf8")}\nMy own rule.\n`);
+  git("commit", "-q", "-a", "-m", "my rule");
+  ok(["init"]);
+  assert.doesNotMatch(readFileSync(skill, "utf8"), /My own rule/, "init replaced it");
+  assert.equal(note.exec(ok(["uninit"]))?.[1], ".claude/skills/pair/SKILL.md and AGENTS.md");
+  assert.match(git("diff"), /^-My own rule\.$/m, "which is why the note says to check the diff");
+  git("checkout", "--", ".claude", "AGENTS.md");
+
+  // Through AGENTS.md -> CLAUDE.md, the change is in CLAUDE.md.
+  git("rm", "-q", "--cached", "-r", ".claude");
+  rmSync(join(root, ".claude"), { recursive: true });
+  renameSync(agents, join(root, "CLAUDE.md"));
+  symlinkSync("CLAUDE.md", agents);
+  git("add", "--force", "AGENTS.md", "CLAUDE.md");
+  git("commit", "-q", "-m", "linked");
+  assert.equal(note.exec(ok(["uninit"]))?.[1], "CLAUDE.md");
+  assert.equal(git("status", "--porcelain", "--untracked-files=no"), " M CLAUDE.md\n");
 });
 
 test("uninit --purge also deletes the channel and auto mode's state, and only uninit takes it", () => {
