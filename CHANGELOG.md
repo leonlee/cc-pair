@@ -8,6 +8,10 @@
   reviewer. `pair wait` now marks its channel while it runs (refreshed every 30 seconds; a mark
   older than 90 seconds doesn't count), and `pair status` shows who is waiting (`waiting:`, and
   `waiting` in `--json`).
+- `pair uninit` says when git tracks the pair instructions it removed, so git status shows changes
+  to those files afterwards, naming each file as git does (through a link such as `AGENTS.md` ->
+  `CLAUDE.md`, the file linked to). Check the diff and stage only the changes you mean to commit;
+  `pair init` puts pair back.
 
 ## 0.11.0 (2026-11-20)
 

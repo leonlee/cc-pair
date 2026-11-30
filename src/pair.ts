@@ -2387,6 +2387,41 @@ function shellQuote(text: string): string {
   return `'${text.replaceAll("'", `'\\''`)}'`;
 }
 
+/** A path relative to the worktree, or undefined if it leads outside. */
+function insideWorktree(root: string, path: string): string | undefined {
+  const inside = relative(realpathSync(root), path);
+  return inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside) ? undefined : inside;
+}
+
+/**
+ * Git's index copy of a file in this worktree, which git status compares the file with. Undefined if git doesn't
+ * track it, or this isn't a repository, or git is missing. Raw bytes as staged: no filters or textconv.
+ */
+function indexCopy(root: string, path: string): string | undefined {
+  const inside = insideWorktree(root, path);
+  if (inside === undefined) {
+    return undefined;
+  }
+  try {
+    return execFileSync("git", ["cat-file", "blob", `:${inside.split(sep).join("/")}`], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * A skill pair wrote, perhaps edited since: stamped since 0.4.0, or exactly as 0.1.x wrote it. Not one that only
+ * has pair's name. ponytail: 0.2.0 to 0.3.1 wrote neither, so theirs isn't recognized; add their hashes if that matters.
+ */
+function pairWroteSkill(text: string): boolean {
+  return STAMP.test(text) || RELEASED_SKILL_SHA256.includes(createHash("sha256").update(text).digest("hex"));
+}
+
+/** The directory entry a path names, through linked parent directories: what deleting it removes. */
+function entryPath(path: string): string {
+  return join(realpathSync(dirname(path)), basename(path));
+}
+
 /**
  * Undoes `init` in this worktree. Every version so far wrote the same two paths and section markers,
  * so this also cleans up after older versions. History and global setup are only reported.
@@ -2394,6 +2429,9 @@ function shellQuote(text: string): string {
 function uninit(channel: string, root: string, purge: boolean): string {
   const removed: string[] = [];
   const notes: string[] = [];
+  // Files whose index copy holds pair's instructions, which uninit removed: git status shows that removal.
+  // Named as git sees them: the entry deleted, or the file rewritten through a link.
+  const tracked: string[] = [];
 
   const skillDir = join(root, ".claude", "skills", "pair");
   const skillPath = join(skillDir, "SKILL.md");
@@ -2409,6 +2447,8 @@ function uninit(channel: string, root: string, purge: boolean): string {
   const skill = readOrNote(skillPath);
   if (skill !== undefined) {
     if (unstamped(skill) === unstamped(claudeSkill()) || RELEASED_SKILL_SHA256.includes(createHash("sha256").update(skill).digest("hex"))) {
+      const entry = entryPath(skillPath); // before the directories go
+      if (pairWroteSkill(indexCopy(root, entry) ?? "")) tracked.push(entry); // git has pair's skill, not just a file at its path
       rmSync(skillPath);
       removed.push(skillPath);
       // Drop the directories init created, up to the first one that holds something else.
@@ -2428,6 +2468,9 @@ function uninit(channel: string, root: string, purge: boolean): string {
   const agents = readOrNote(agentsPath) ?? "";
   if (PAIR_SECTION.test(agents)) {
     const rest = withoutAppendedSection(agents).replace(PAIR_SECTIONS, "");
+    // Through a link such as AGENTS.md -> CLAUDE.md, a rewrite changes the file linked to; a deletion, the link.
+    const entry = rest.trim() === "" ? entryPath(agentsPath) : instructionPath(root, agentsPath);
+    if (PAIR_SECTION.test(indexCopy(root, entry) ?? "")) tracked.push(entry);
     if (rest.trim() === "") {
       rmSync(agentsPath);
       removed.push(`${agentsPath} (it held only the pair section)`);
@@ -2435,6 +2478,14 @@ function uninit(channel: string, root: string, purge: boolean): string {
       writeInstruction(root, agentsPath, rest);
       removed.push(`the pair section of ${agentsPath}`);
     }
+  }
+  if (tracked.length > 0) {
+    const names = tracked.map((path) => insideWorktree(root, path) ?? path).join(" and ");
+    notes.push(
+      // Only what git shows: the committed copy has pair's marks, but may be partly or wholly the user's own text.
+      `Git tracks ${names}, so git status shows changes to them after uninit. Check the diff and stage only the changes you mean to commit. `
+        + "To put pair back, run `pair init`.",
+    );
   }
 
   // A symlinked channel is never entered, only unlinked by --purge.
@@ -3436,11 +3487,11 @@ async function main(argv: string[]): Promise<number> {
         return upgrade(root);
       case "uninit":
         if (!values.purge) {
-          console.log(uninit(channel, root, false));
+          console.log(forTerminal(uninit(channel, root, false))); // a name can come from a link in a cloned repository
           return 0;
         }
         // A running session, or one serving this worktree, holds its lock: purge never deletes a live channel.
-        try { console.log(await withAutoStopped(stateDir(channel), () => uninit(channel, root, true), "uninit --purge")); }
+        try { console.log(forTerminal(await withAutoStopped(stateDir(channel), () => uninit(channel, root, true), "uninit --purge"))); }
         catch (error) { throw new PairError(errorMessage(error)); }
         return 0;
       case "register":
