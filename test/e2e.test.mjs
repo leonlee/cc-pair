@@ -127,6 +127,11 @@ async function until(check, what) {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 2500));
 
+/** A channel's wait marks, sorted, without one still being written: that's a dot-file until it's renamed into place. */
+function waitMarks(channel) {
+  try { return readdirSync(join(channel, "waiting")).filter((mark) => !mark.startsWith(".")).sort(); } catch { return []; }
+}
+
 /** pair mcp's own files for the channel holding `pending`: they live in XDG_STATE_HOME, not the channel. */
 function mcpState(root, pending, thread) {
   const channel = dirname(dirname(dirname(pending)));
@@ -784,7 +789,7 @@ test("a manual wait marks its channel while it runs, and status shows who waits"
   ok(["init"]);
   const channel = channelOf(ok);
   assert.match(ok(["status"]), /^waiting: nobody$/m);
-  const marks = () => { try { return readdirSync(join(channel, "waiting")).sort(); } catch { return []; } };
+  const marks = () => waitMarks(channel);
   const waiter = spawn("node", [CLI, "wait", "--as", "claude", "--timeout", "30"], { cwd: root, env, stdio: "ignore" });
   const exited = new Promise((resolve) => waiter.once("exit", resolve));
   await until(() => marks().length === 1, "the wait leaves a mark");
@@ -839,7 +844,9 @@ test("a request sent where its reviewer doesn't listen, but does in another work
   git(main, "worktree", "add", "-q", linked);
   const at = (cwd, args, input) => spawnSync("node", [CLI, ...args], { cwd, env, input, encoding: "utf8" });
   assert.equal(at(main, ["init"]).status, 0);
-  const marked = () => { try { return readdirSync(join(at(main, ["status"]).stdout.split("\n")[0].replace("channel: ", ""), "waiting")).length > 0; } catch { return false; } };
+  const channelAt = (cwd) => at(cwd, ["status"]).stdout.split("\n")[0].replace("channel: ", "");
+  // For polling: a status run that failed this time is no marks yet, so until tries again.
+  const marksAt = (cwd) => { try { return waitMarks(channelAt(cwd)); } catch { return []; } };
 
   let sent = at(linked, ["send", "request", "--as", "codex", "-"], "nobody listens anywhere");
   assert.equal(sent.status, 0, sent.stderr);
@@ -848,7 +855,7 @@ test("a request sent where its reviewer doesn't listen, but does in another work
 
   const waiter = spawn("node", [CLI, "wait", "--as", "claude", "--timeout", "30"], { cwd: main, env, stdio: "ignore" });
   const exited = new Promise((resolve) => waiter.once("exit", resolve));
-  await until(marked, "claude waits in the main worktree");
+  await until(() => marksAt(main).length > 0, "claude waits in the main worktree");
   sent = at(linked, ["send", "request", "--as", "codex", "-"], "sent from the wrong checkout");
   assert.equal(sent.status, 0, sent.stderr);
   assert.ok(sent.stderr.includes(`pair: warning: claude doesn't wait or get notified on this worktree's channel, but does on the one for ${realpathSync(main)}.`), sent.stderr);
@@ -864,7 +871,6 @@ test("a request sent where its reviewer doesn't listen, but does in another work
   assert.equal(at(linked, ["reset", "--as", "codex"]).status, 0);
 
   // Judged before sending: a waiter here that takes the request at once and leaves doesn't make it look misdirected.
-  const channelAt = (cwd) => at(cwd, ["status"]).stdout.split("\n")[0].replace("channel: ", "");
   const hook = join(root, "slow-send.cjs");
   writeFileSync(hook, `
 const fs = require("node:fs");
@@ -877,7 +883,7 @@ require("node:module").syncBuiltinESMExports();
 `);
   const waiters = [main, linked].map((cwd) => spawn("node", [CLI, "wait", "--as", "claude", "--timeout", "30"], { cwd, env, stdio: "ignore" }));
   const waitersExited = waiters.map((waiter) => new Promise((resolve) => waiter.once("exit", resolve)));
-  await until(() => [main, linked].every((cwd) => { try { return readdirSync(join(channelAt(cwd), "waiting")).length > 0; } catch { return false; } }), "claude waits in both worktrees");
+  await until(() => [main, linked].every((cwd) => marksAt(cwd).length > 0), "claude waits in both worktrees");
   sent = spawnSync("node", ["--require", hook, CLI, "send", "request", "--as", "codex", "-"], { cwd: linked, env, input: "taken at once", encoding: "utf8" });
   assert.equal(sent.status, 0, sent.stderr);
   assert.doesNotMatch(sent.stderr, /warning/);
@@ -889,7 +895,7 @@ require("node:module").syncBuiltinESMExports();
   writeFileSync(join(channelAt(linked), "codex.session"), "{ not json");
   const codexWaits = spawn("node", [CLI, "wait", "--as", "codex", "--timeout", "30"], { cwd: main, env, stdio: "ignore" });
   const codexExited = new Promise((resolve) => codexWaits.once("exit", resolve));
-  await until(() => { try { return readdirSync(join(channelAt(main), "waiting")).some((mark) => mark.startsWith("codex.")); } catch { return false; } }, "codex waits in the main worktree");
+  await until(() => marksAt(main).some((mark) => mark.startsWith("codex.")), "codex waits in the main worktree");
   sent = at(linked, ["send", "request", "--as", "claude", "-"], "for codex");
   assert.equal(sent.status, 0, sent.stderr);
   assert.ok(sent.stderr.includes(`pair: warning: codex doesn't wait or get notified on this worktree's channel, but does on the one for ${realpathSync(main)}.`), sent.stderr);
