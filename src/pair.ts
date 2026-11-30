@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeSession, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped } from "./auto.js";
+import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeSession, duration, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped } from "./auto.js";
 import { codexControlSocket, loadedThreads } from "./daemon.js";
 import { guideStart, guidedArgv, linePrompter, type StartFacts } from "./guide.js";
 
@@ -93,6 +93,7 @@ interface Message {
   verdict?: Verdict;
   status: ThreadStatus;
   budget?: number; // a brainstorm request only: the partner's turns, fixed when it opens
+  evidence?: AttachedEvidence; // a request or response sent with --evidence
   body: string;
 }
 
@@ -456,7 +457,9 @@ function readMessage(path: string, thread: Thread): Message {
   if (wantsBudget !== (budget !== undefined) || (budget !== undefined && !(Number.isInteger(budget) && budget >= 1))) {
     throw new PairError(`${corrupt} a brainstorm request needs a positive whole budget, and no other message has one (got "${fields.budget ?? "none"}")`);
   }
-  return { file: path, from, type, round, verdict, status, budget, body };
+  // Never fatal: a message with evidence pair can't read is still delivered, its evidence shown as unavailable.
+  const evidence = fields.evidence === undefined || type === "review" ? undefined : parseEvidence(fields.evidence);
+  return { file: path, from, type, round, verdict, status, budget, evidence, body };
 }
 
 function readThread(dir: string, thread: Thread): Message[] {
@@ -565,6 +568,7 @@ function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | 
     ...(message.verdict ? [`verdict: ${message.verdict}`] : []),
     `status: ${message.status}`,
     ...(message.budget ? [`budget: ${message.budget}`] : []),
+    ...(message.evidence?.kind === "records" ? [`evidence: ${JSON.stringify({ fingerprint: message.evidence.fingerprint, records: message.evidence.records })}`] : []),
     "---",
     body.trimEnd(),
     "",
@@ -581,7 +585,7 @@ function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | 
   return finalPath;
 }
 
-function send(channel: string, me: Agent, partner: Agent, type: MessageType, body: string, verdict?: Verdict, brainstorm = false): string {
+function send(channel: string, me: Agent, partner: Agent, type: MessageType, body: string, verdict?: Verdict, brainstorm = false, evidence?: AttachedEvidence): string {
   if (type === "review") {
     return sendReview(channel, me, partner, body, verdict);
   }
@@ -597,14 +601,14 @@ function send(channel: string, me: Agent, partner: Agent, type: MessageType, bod
     }
     // Fixed now, so the budget can't differ between the agents' shells or change after a restart. Rounds are whole.
     const opening = brainstorm ? { status: "brainstorming" as const, budget: Math.ceil(maxRounds()) } : { status: "open" as const };
-    return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening }, body);
+    return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening, evidence }, body);
   }
   if (state.kind !== "awaiting-response") {
     throw new PairError(`cannot send response: no open review from ${thread.reviewer} (thread is ${state.kind})`);
   }
   const round = state.last.round + 1;
   const status = KINDS[kindOf(state.last.status)].active;
-  return writeMessage(dirname(state.last.file), messages.length + 1, { from: me, type, round, status }, body);
+  return writeMessage(dirname(state.last.file), messages.length + 1, { from: me, type, round, status, evidence }, body);
 }
 
 function sendReview(channel: string, me: Agent, partner: Agent, body: string, verdict?: Verdict): string {
@@ -736,26 +740,26 @@ function messageHeader(message: Message, laneName: string): string {
   return `== pair: ${kind}${message.type} from ${message.from} · ${laneName} · round ${message.round}${verdict} ==`;
 }
 
-function formatMessage(me: Agent, pending: Pending): string {
+function formatMessage(me: Agent, pending: Pending, root: string): string {
   const { thread, state } = pending;
   const { last } = state;
   const header = messageHeader(last, basename(thread.lane));
   const history = historyLine(pending);
   const budget = budgetOf([...pending.earlier, last]);
   const to = state.kind === "awaiting-review" ? thread.author : thread.reviewer;
-  return [header, ...(history ? [history] : []), last.body.trimEnd(), `== next: ${nextStep(me, to, state, budget)} ==`].join("\n");
+  return [header, ...(history ? [history] : []), last.body.trimEnd(), ...evidenceLines(last.evidence, root), `== next: ${nextStep(me, to, state, budget)} ==`].join("\n");
 }
 
 /**
  * Prints the message, then archives a closed thread. Archiving last keeps the `== pair:` header on
  * the first line even when cleanup warns on stderr, since agents read stdout and stderr merged.
  */
-async function wait(channel: string, me: Agent, timeoutSeconds: number, scope?: Thread, archiveClosed = true): Promise<boolean> {
+async function wait(channel: string, root: string, me: Agent, timeoutSeconds: number, scope?: Thread, archiveClosed = true): Promise<boolean> {
   const deadline = Date.now() + timeoutSeconds * 1000;
   while (true) {
     const pending = channelAccess(channel, () => pendingFor(channel, me, scope));
     if (pending) {
-      console.log(forTerminal(formatMessage(me, pending)));
+      console.log(forTerminal(formatMessage(me, pending, root)));
       if (pending.state.kind === "closed" && archiveClosed) {
         try {
           channelAccess(channel, () => archive(channel, pending.state.last));
@@ -772,6 +776,265 @@ async function wait(channel: string, me: Agent, timeoutSeconds: number, scope?: 
     }
     await sleep(POLL_MS);
   }
+}
+
+const EVIDENCE_DIR = "evidence"; // pair test's records, which pair send --evidence attaches
+const EVIDENCE_FILE = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6}\.json$/;
+const EVIDENCE_KEEP = 50; // records kept per channel, newest
+const EVIDENCE_ROWS = 10; // runs one message carries at most, newest first
+const FINGERPRINT_BYTES = 256 * 1024 * 1024; // changed and untracked bytes a fingerprint hashes at most
+
+/** A worktree's Git-visible inputs, or why pair can't fingerprint them. */
+type Fingerprint = { kind: "ok"; digest: string } | { kind: "unavailable"; reason: string };
+
+/** One pair test run. before and after are fingerprint digests; after is "" when it couldn't be taken. */
+interface RunRecord {
+  command: string;
+  cwd: string; // relative to the worktree, with /, "" for its root
+  exit: number;
+  startedAt: string;
+  durationMs: number;
+  before: string;
+  after: string;
+}
+
+/** What a request or response sent with --evidence carries: the fingerprint at send time and the runs that started from it. */
+type AttachedEvidence = { kind: "records"; fingerprint: string; records: RunRecord[] } | { kind: "unreadable" };
+
+/** NUL-separated output, such as git's -z, as raw byte strings: a path needn't be valid UTF-8. */
+function splitNul(bytes: Buffer): Buffer[] {
+  const parts: Buffer[] = [];
+  let start = 0;
+  for (let end = bytes.indexOf(0); end !== -1; end = bytes.indexOf(0, start)) {
+    if (end > start) {
+      parts.push(bytes.subarray(start, end));
+    }
+    start = end + 1;
+  }
+  if (start < bytes.length) {
+    parts.push(bytes.subarray(start));
+  }
+  return parts;
+}
+
+/**
+ * A digest of what Git shows of a worktree: HEAD, and the kind, exec bit and bytes of every path that differs from
+ * HEAD or is untracked and not ignored, paths and link targets as raw bytes. Not covered: ignored files, changes Git
+ * doesn't show (line endings it normalizes, modes with core.fileMode off, filtered files), the index, dependencies
+ * and the environment. Unavailable without a commit, with a submodule, with assume-unchanged or skip-worktree
+ * files, with a nested repository, or past FINGERPRINT_BYTES.
+ */
+function fingerprint(root: string): Fingerprint {
+  const options = { cwd: root, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024 * 1024 };
+  const git = (args: string[]): Buffer[] => splitNul(execFileSync("git", ["--literal-pathspecs", ...args], options));
+  const unavailable = (reason: string): Fingerprint => ({ kind: "unavailable", reason });
+  let head: string;
+  try {
+    head = execFileSync("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { ...options, encoding: "utf8" }).trim();
+  } catch {
+    return unavailable("this worktree has no commit yet, or isn't a git repository");
+  }
+  const listed = new Map<string, Buffer>(); // by the path's bytes
+  try {
+    // Each entry is "TAG MODE OBJECT STAGE\tPATH". A lowercase tag is assume-unchanged, S skip-worktree, mode
+    // 160000 a submodule: Git doesn't show changes to the first two, and a submodule can change (or be deinitialized)
+    // without any diff from HEAD.
+    for (const entry of git(["ls-files", "-v", "-s", "-z"])) {
+      if (/^[a-zS] /.test(entry.subarray(0, 2).toString("latin1"))) {
+        return unavailable("a file is marked assume-unchanged or skip-worktree, so Git doesn't show its changes");
+      }
+      if (entry.subarray(2, 9).toString("latin1") === "160000 ") {
+        return unavailable("this repository has a submodule, which pair doesn't cover");
+      }
+    }
+    for (const path of [
+      ...git(["diff", "HEAD", "--name-only", "-z", "--no-renames"]),
+      ...git(["ls-files", "--others", "--exclude-standard", "-z"]),
+    ]) {
+      listed.set(path.toString("hex"), path);
+    }
+  } catch (error) {
+    return unavailable(`git failed: ${errorMessage(error)}`);
+  }
+  const hash = createHash("sha256").update(`pair fingerprint 1\0${head}\0`);
+  let budget = FINGERPRINT_BYTES;
+  for (const path of [...listed.values()].sort(Buffer.compare)) {
+    const full = Buffer.concat([Buffer.from(`${root}${sep}`), path]);
+    hash.update(path).update("\0");
+    try {
+      const stats = lstatSync(full, { throwIfNoEntry: false });
+      if (!stats) {
+        hash.update("missing");
+      } else if (stats.isSymbolicLink()) {
+        hash.update("link ").update(readlinkSync(full, { encoding: "buffer" }));
+      } else if (stats.isFile()) {
+        budget -= stats.size;
+        if (budget < 0) {
+          return unavailable(`the changed and untracked files hold more than ${FINGERPRINT_BYTES} bytes`);
+        }
+        hash.update(`${stats.mode & 0o111 ? "exec" : "file"} ${createHash("sha256").update(readFileSync(full)).digest("hex")}`);
+      } else {
+        return unavailable(`${path.toString()} is a nested repository or another kind of file pair can't cover`);
+      }
+    } catch (error) {
+      return unavailable(`can't read ${path.toString()}: ${errorMessage(error)}`);
+    }
+    hash.update("\0");
+  }
+  return { kind: "ok", digest: `v1:${hash.digest("hex")}` };
+}
+
+const DIGEST = /^v1:[0-9a-f]{64}$/;
+
+function isRunRecord(value: unknown): value is RunRecord {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  return typeof record.command === "string" && typeof record.cwd === "string" && Number.isInteger(record.exit)
+    && typeof record.startedAt === "string" && !Number.isNaN(Date.parse(record.startedAt))
+    && typeof record.durationMs === "number" && Number.isFinite(record.durationMs)
+    && typeof record.before === "string" && DIGEST.test(record.before)
+    && typeof record.after === "string" && (record.after === "" || DIGEST.test(record.after));
+}
+
+function evidenceFiles(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((name) => EVIDENCE_FILE.test(name)).sort();
+  } catch {
+    return [];
+  }
+}
+
+/** Written whole, then renamed into place; only the newest EVIDENCE_KEEP records stay. */
+function recordRun(channel: string, record: RunRecord): void {
+  const dir = join(channel, EVIDENCE_DIR);
+  realDirectory(channel);
+  realDirectory(dir);
+  mkdirSync(dir, { recursive: true });
+  const name = `${record.startedAt.replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}.json`;
+  const temp = join(dir, `.${name}.${randomBytes(6).toString("hex")}.tmp`);
+  writeChannelFile(temp, `${JSON.stringify(record)}\n`, constants.O_EXCL);
+  try {
+    renameSync(temp, join(dir, name));
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+  for (const old of evidenceFiles(dir).slice(0, -EVIDENCE_KEEP)) {
+    rmSync(join(dir, old), { force: true });
+  }
+}
+
+/** The channel's run records, oldest first. One pair can't read is skipped. */
+function readRuns(channel: string): RunRecord[] {
+  const dir = join(channel, EVIDENCE_DIR);
+  if (!isRealDirectory(dir)) {
+    return [];
+  }
+  return evidenceFiles(dir).flatMap((name) => {
+    try {
+      const record: unknown = JSON.parse(readRegularFile(join(dir, name), { max: 64 * 1024, single: true }));
+      return isRunRecord(record) ? [record] : [];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** Runs a command through the platform shell, as the user would, and records its result. Returns its exit status. */
+function testAndRecord(channel: string, root: string, command: string): number {
+  const note = (text: string): void => console.error(forTerminal(`pair: ${text}`, process.stderr));
+  // Taken before the run: the command may remove the directory it runs in.
+  const cwd = relative(realpathSync(root), realpathSync(process.cwd())).split(sep).join("/");
+  const before = fingerprint(root);
+  const started = Date.now();
+  const run = spawnSync(command, { shell: true, stdio: "inherit" });
+  const durationMs = Date.now() - started;
+  if (run.error) {
+    throw new PairError(`couldn't run ${command}: ${errorMessage(run.error)}`);
+  }
+  const exit = run.status ?? 128 + (run.signal ? osConstants.signals[run.signal] : 0);
+  if (before.kind !== "ok") {
+    note(`not recorded as evidence: ${before.reason}`);
+    return exit;
+  }
+  // From here on, a failure only costs the record: the command's status stands.
+  try {
+    const after = fingerprint(root);
+    const record: RunRecord = {
+      command,
+      cwd,
+      exit,
+      startedAt: new Date(started).toISOString(),
+      durationMs,
+      before: before.digest,
+      after: after.kind === "ok" ? after.digest : "",
+    };
+    channelAccess(channel, () => recordRun(channel, record));
+    recordWorktree(channel, root);
+    note(record.after === record.before
+      ? `recorded exit ${exit} for this checkout's Git-visible files; pair send --evidence attaches it`
+      : "recorded, but Git-visible files changed while it ran, so it isn't evidence for them: run it again");
+  } catch (error) {
+    note(`warning: couldn't record the result as evidence: ${errorMessage(error)}`);
+  }
+  return exit;
+}
+
+/** For pair send --evidence: per directory and command, the latest run that started from the checkout as it is now. */
+function evidenceToAttach(channel: string, root: string): AttachedEvidence {
+  const current = fingerprint(root);
+  if (current.kind !== "ok") {
+    throw new PairError(`can't attach evidence: ${current.reason}. Send without --evidence`);
+  }
+  // The latest attempt counts, whether it passed or changed files while it ran: an older pass can't hide it.
+  const latest = new Map<string, RunRecord>();
+  for (const run of readRuns(channel)) {
+    if (run.before === current.digest) {
+      latest.set(JSON.stringify([run.cwd, run.command]), run);
+    }
+  }
+  const records = [...latest.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt)).slice(0, EVIDENCE_ROWS);
+  if (records.length === 0) {
+    throw new PairError("no pair test run started from this checkout's Git-visible files: run your checks with pair test, then send again, or send without --evidence");
+  }
+  return { kind: "records", fingerprint: current.digest, records };
+}
+
+function parseEvidence(text: string): AttachedEvidence {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (typeof value === "object" && value !== null) {
+      const { fingerprint: digest, records } = value as Record<string, unknown>;
+      // Every run must have started from the fingerprint the message was sent with: that's what it's evidence for.
+      if (typeof digest === "string" && DIGEST.test(digest) && Array.isArray(records) && records.length > 0 && records.length <= EVIDENCE_ROWS
+        && records.every((record) => isRunRecord(record) && record.before === digest)) {
+        return { kind: "records", fingerprint: digest, records };
+      }
+    }
+  } catch {
+    // unreadable, below
+  }
+  return { kind: "unreadable" };
+}
+
+/** Shown on delivery, after the body, with the checkout checked again now: it may have changed since the send. */
+function evidenceLines(evidence: AttachedEvidence | undefined, root: string): string[] {
+  if (evidence === undefined) {
+    return [];
+  }
+  if (evidence.kind === "unreadable") {
+    return ["== evidence: attached, but pair can't read it; treat it as unavailable =="];
+  }
+  const now = fingerprint(root);
+  const state = now.kind !== "ok" ? `pair can't check the checkout now (${now.reason}), so treat it as unverified`
+    : now.digest === evidence.fingerprint ? "Git-visible files match the checkout now"
+    : "the checkout changed since it was sent, so treat it as stale";
+  return [`== evidence recorded by pair test · ${state} ==`, ...evidence.records.map((run) => {
+    const changed = run.after === run.before ? "" : " · Git-visible files changed while it ran, so it doesn't count";
+    return `- exit ${run.exit}: ${oneLine(run.command)} (in ${run.cwd ? oneLine(run.cwd) : "the worktree root"}, took ${duration(run.durationMs)}, at ${run.startedAt})${changed}`;
+  })];
 }
 
 /** A manual pair wait in progress, from its mark in the channel. */
@@ -2860,7 +3123,8 @@ const USAGE = `usage:
   pair stop                                           (stop this worktree's auto session and its managed agents)
   pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
                                                       (change a running auto session's reviewer, without a restart)
-  pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--verdict approve|changes|continue|complete] <file|->
+  pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict approve|changes|continue|complete] <file|->
+  pair test <command>                                 (run a check and record its result, for pair send --evidence)
   pair wait --as NAME [--timeout seconds]             (prints "no message … yet" on timeout)
   pair status [--json]
   pair history [thread-id]                            (list finished threads, or show any thread)
@@ -2974,7 +3238,7 @@ options:
 Stop this worktree's auto session (pair start): the author, its managed reviewers, and their tools.
 When pair knows the author's conversation ID, it prints a command that starts the session again in
 this worktree and resumes that conversation; pair start --resume does the same with new options.`,
-  send: `usage: pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--verdict VERDICT] <FILE|->
+  send: `usage: pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <FILE|->
 
 Send a message on this worktree's channel. The body is read from FILE, or from stdin with -.
 NAME is a participant: claude and codex are the defaults, any lowercase name (letters, digits, _)
@@ -2989,6 +3253,8 @@ options:
 ${AS_OPTION}
   --to NAME                    the partner the message goes to (see above)
   --brainstorm                 with request: open a brainstorm instead of a review
+  --evidence                   with request or response: attach the latest pair test result of each
+                               command run on the checkout as it is now (see pair help test)
   --verdict <approve|changes>  required for review; approve closes the thread
   --verdict <continue|complete>
                                the same in a brainstorm; complete closes it with a summary
@@ -2996,6 +3262,24 @@ ${AS_OPTION}
 A thread is escalated when changes are still requested after PAIR_MAX_ROUNDS rounds (default 3).
 A brainstorm gets PAIR_MAX_ROUNDS turns from the reviewer, fixed when it opens, and the last one
 must complete it. In auto mode, request and response wait for the managed reply and print it.`,
+  test: `usage: pair test <command>
+
+Run a check, such as a build or tests, and record its result so pair send --evidence can attach it.
+The command runs through the platform shell in this directory, as you'd type it. Pass it as one
+quoted argument, as in pair test 'npm test -- --grep x'. Its output is shown as usual and pair test
+exits with its status.
+
+pair records the command, its directory, exit status and time, and a fingerprint of the files Git
+shows: HEAD, plus every changed or untracked file that isn't ignored. A send with --evidence
+attaches, per command, the latest run that started from the checkout as it is now, so change a file
+and the earlier runs no longer count. When the reviewer's pair wait delivers the message, pair
+checks the checkout again and says whether it still matches.
+
+Not covered: ignored files (such as build output and dependencies), changes Git doesn't show (line
+endings it normalizes, modes with core.fileMode off, filtered files), the toolchain and the sandbox.
+Without a commit, with a submodule, or with assume-unchanged or skip-worktree files, pair runs the
+command but can't record it. The command is copied into
+the thread when attached: don't put secrets in it.`,
   wait: `usage: pair wait --as NAME [--timeout SECONDS]
 
 Wait until a message for --as arrives in any of its lanes (replies it owes as an author first, then
@@ -3079,7 +3363,7 @@ options:
   -v, --verbose                show full command lines`,
 };
 
-const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" } } as const;
+const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" } } as const;
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
@@ -3114,6 +3398,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (values.brainstorm && (command !== "send" || rest[0] !== "request")) {
     throw new PairError("--brainstorm is only supported by pair send request");
+  }
+  if (values.evidence && (command !== "send" || (rest[0] !== "request" && rest[0] !== "response"))) {
+    throw new PairError("--evidence is only supported by pair send request and pair send response");
   }
   if (values["max-reviews"] !== undefined && command !== "start" && command !== "reviewer") {
     throw new PairError("--max-reviews is only supported by pair start and pair reviewer");
@@ -3416,14 +3703,22 @@ async function main(argv: string[]): Promise<number> {
         const partner = partnerFor(me, type);
         // Judged before sending: a waiter here may take the request and leave at once.
         const misdirected = type === "request" && !process.env.PAIR_AUTO_ROLE ? elsewhereWarning(root, channel, partner) : undefined;
-        console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm))}`);
+        const evidence = values.evidence ? channelAccess(channel, () => evidenceToAttach(channel, root)) : undefined;
+        console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, evidence))}`);
+        if (evidence?.kind === "records") console.log(`attached: evidence from ${evidence.records.length} pair test ${evidence.records.length === 1 ? "run" : "runs"}`);
         recordWorktree(channel, root);
         if (misdirected) console.error(forTerminal(misdirected, process.stderr));
-        if (type !== "review" && await managedReview(me) && !(await wait(channel, me, 1, sessionLane(me)))) {
+        if (type !== "review" && await managedReview(me) && !(await wait(channel, root, me, 1, sessionLane(me)))) {
           throw new PairError("the managed review finished, but another pair wait already took it; run pair history to read it");
         }
         return 0;
       }
+      case "test":
+        // One shell command string: joining separate arguments would lose their boundaries and quoting.
+        if (rest.length !== 1 || rest[0].trim() === "") {
+          throw new PairError("pair test takes the command as one quoted argument, as in pair test 'npm test -- --grep x'");
+        }
+        return testAndRecord(channel, root, rest[0]);
       case "wait": {
         autoKeep(); // reject a bad PAIR_KEEP before touching any thread
         const me = agent();
@@ -3437,7 +3732,7 @@ async function main(argv: string[]): Promise<number> {
         const unmark = process.env.PAIR_AUTO_ROLE ? () => {} : markWaiting(channel, me);
         let delivered: boolean;
         try {
-          delivered = await wait(channel, me, autoAuthor ? 0 : timeout, sessionLane(me), !autoAuthor);
+          delivered = await wait(channel, root, me, autoAuthor ? 0 : timeout, sessionLane(me), !autoAuthor);
         } finally {
           unmark();
         }

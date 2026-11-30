@@ -18,6 +18,7 @@
 - **方案审查**：任何格式的计划或设计文档；之后的代码审查可以引用已批准的方案。
 - **头脑风暴**：在还没有设计时先讨论思路，轮数固定，最后给出选项和待决定事项。
 - **并行工作**：子代理在各自的 worktree 里各跑一套审查流程，最多同时 N 个审查。
+- **测试证据**：`pair test` 记录检查结果和代码状态的指纹，审查者可以直接采信，不必重跑（[§6.4](#64-测试证据)）。
 - **随时调整审查者**：`pair reviewer` 不用重启就能更换审查者的模型或 effort。
 - **Worktree**：每个 worktree 一个独立通道，多组 pair 可以并行。
 - **可恢复**：作者对话可续接；审查失败时请求留在磁盘上可重试；有历史记录和重置功能。
@@ -272,6 +273,27 @@ pair start claude --serve-worktrees --reviewers 2
 
 各个 worktree 的审查共用一个先到先服务的队列，最多同时 N 个；一个 worktree 失败不影响其他。pair 不会在被服务的 worktree 里写任何文件，也不会创建、合并或删除 worktree。分开批准的几部分，合并后仍要审查整体结果。
 
+### 6.4. 测试证据
+
+审查者把请求里的 Validation 当作作者的说法，所以常常把同样的构建和测试再跑一遍，耗费 token。作者用 `pair test` 跑的检查，pair 会把结果和它运行时的文件状态绑定，审查者可以直接采信，不必重跑：
+
+```sh
+pair test 'npm test'          # 照常运行，然后记录结果
+pair send request --as claude --evidence - <<'EOF'
+…
+EOF
+```
+
+`pair test` 通过系统 shell 运行命令，并以命令的退出码退出。它记录命令、所在目录、退出码和时间，以及 git 能看到的文件的指纹：HEAD，加上每个改动过的或未被忽略的新文件的内容和可执行位。`pair send request` 或 `pair send response` 加上 `--evidence` 时，pair 为每条命令附上从当前代码状态开始的最新一次运行；一条都没有时发送失败，什么都不会发出。不加 `--evidence` 则一切照旧。审查者的 `pair wait` 收到消息时，pair 会再核对一次代码状态：
+
+```
+== evidence recorded by pair test · Git-visible files match the checkout now ==
+- exit 0: npm test (in the worktree root, took 2m41s, at 2026-11-30T08:40:12.345Z)
+== next: review it, then: pair send review --verdict approve|changes --as codex <file|-> ==
+```
+
+文件一致的检查，审查者可以采信，除非它要检查的内容依赖指纹覆盖不到的东西：被忽略的文件（构建产物、依赖）、git 看不到的改动（它规范化掉的换行符、`core.fileMode` 关闭时的权限变化、经过过滤器的文件）、工具链和沙箱。审查者会说明哪些检查是采信的、哪些是自己跑的。改动之前的证据、运行中改动了文件的运行、以及 pair 无法再次核对的证据，都只算作者的说法。仓库还没有提交、有子模块、或有 assume-unchanged 或 skip-worktree 的文件时，pair 照常运行命令，但不记录。附上的命令会复制进对话记录，不要在命令里放密钥。审查者那边如果是旧版 pair，收到的消息不带证据。Windows 应该可用，但尚未测试。
+
 ## 7. Worktree
 
 每个 worktree 有自己的通道，不同 worktree 里的 pair 互不干扰。作者和审查者必须在同一个 worktree 里运行。
@@ -302,7 +324,8 @@ pair start [AUTHOR_CLI [REVIEWER_CLI]] [--as NAME] [--reviewer NAME] [options] [
 pair stop
 pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
 pair reviewer --timeout SECONDS
-pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--verdict VERDICT] <file|->
+pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <file|->
+pair test <command>
 pair wait --as NAME [--timeout seconds]
 pair status
 pair history [thread-id]

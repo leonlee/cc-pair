@@ -2094,3 +2094,99 @@ sys.stdout.buffer.write(output)
     assert.ok(!failed.stdout.includes("\x1b") && !failed.stdout.includes("\x07"), `${args.join(" ")}: no raw control bytes on the terminal`);
   }
 });
+
+test("pair test records a check, and send --evidence attaches the latest runs on the checkout as it is now", () => {
+  const { root, env, run, ok } = sandbox();
+  const git = (...args) => {
+    const result = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd: root, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const tracked = join(root, "a.txt");
+  assert.match(run(["test"]).out, /pair test takes the command as one quoted argument/);
+  assert.match(ok(["test", "true"]), /not recorded as evidence: this worktree has no commit yet, or isn't a git repository/);
+  git("init", "-q");
+  writeFileSync(join(root, ".git", "info", "exclude"), "home\nstate\nignored.txt\n"); // the sandbox's channel lives in the worktree
+  writeFileSync(tracked, "one\n");
+  git("add", "a.txt");
+  git("commit", "-q", "-m", "base");
+
+  // The command's output and exit status pass through.
+  const failed = run(["test", "exit 3"]);
+  assert.equal(failed.code, 3);
+  assert.match(failed.out, /pair: recorded exit 3 for this checkout's Git-visible files/);
+  assert.match(ok(["test", "echo hello"]), /^hello\n/);
+  // The latest attempt per command counts; an ignored file isn't an input.
+  assert.equal(run(["test", "test -f ignored.txt"]).code, 1);
+  writeFileSync(join(root, "ignored.txt"), "");
+  ok(["test", "test -f ignored.txt"]);
+
+  assert.match(run(["send", "review", "--as", "codex", "--evidence", "-"], "x").out, /--evidence is only supported by pair send request and pair send response/);
+  assert.match(ok(["send", "request", "--as", "claude", "--evidence", "-"], "please review"), /attached: evidence from 3 pair test runs/);
+  const delivered = ok(["wait", "--as", "codex", "--timeout", "1"]);
+  const block = /please review\n== evidence recorded by pair test · Git-visible files match the checkout now ==\n((?:- .*\n)+)== next:/.exec(delivered)?.[1];
+  assert.ok(block, delivered);
+  assert.deepEqual(block.trimEnd().split("\n").map((line) => line.replace(/ \(in the worktree root, took \d+s, at \S+\)$/, "")), [
+    "- exit 0: test -f ignored.txt",
+    "- exit 0: echo hello",
+    "- exit 3: exit 3",
+  ]);
+  ok(["send", "review", "--as", "codex", "--verdict", "changes", "-"], "fix it");
+  ok(["wait", "--as", "claude", "--timeout", "1"]);
+
+  // A new untracked file changes the checkout: the earlier runs no longer count, and nothing is sent.
+  writeFileSync(join(root, "new.txt"), "x\n");
+  assert.match(run(["send", "response", "--as", "claude", "--evidence", "-"], "fixed").out, /no pair test run started from this checkout's Git-visible files/);
+  // A run that changes a tracked file doesn't count either.
+  assert.match(ok(["test", "echo two >> a.txt"]), /recorded, but Git-visible files changed while it ran/);
+  assert.match(run(["send", "response", "--as", "claude", "--evidence", "-"], "fixed").out, /no pair test run started/);
+  ok(["test", "true"]);
+  assert.match(ok(["send", "response", "--as", "claude", "--evidence", "-"], "fixed"), /attached: evidence from 1 pair test run$/m);
+  // The exec bit is an input too: changed after the send, the evidence is stale on delivery.
+  chmodSync(tracked, 0o755);
+  assert.match(ok(["wait", "--as", "codex", "--timeout", "1"]), /fixed\n== evidence recorded by pair test · the checkout changed since it was sent, so treat it as stale ==\n- exit 0: true \(/);
+  ok(["send", "review", "--as", "codex", "--verdict", "approve", "-"], "ok");
+  ok(["wait", "--as", "claude", "--timeout", "1"]);
+
+  // Evidence pair can't read is shown as unavailable; the message is still delivered.
+  ok(["test", "true"]);
+  const sent = /^sent: (.*)$/m.exec(ok(["send", "request", "--as", "claude", "--evidence", "-"], "again"))[1];
+  writeFileSync(sent, readFileSync(sent, "utf8").replace(/^evidence: .*$/m, "evidence: {broken"));
+  assert.match(ok(["wait", "--as", "codex", "--timeout", "1"]), /again\n== evidence: attached, but pair can't read it; treat it as unavailable ==\n== next:/);
+  const approve = () => {
+    ok(["send", "review", "--as", "codex", "--verdict", "approve", "-"], "ok");
+    ok(["wait", "--as", "claude", "--timeout", "1"]);
+  };
+  approve();
+  // So is a run that didn't start from the fingerprint the message was sent with.
+  ok(["test", "true"]);
+  const forged = /^sent: (.*)$/m.exec(ok(["send", "request", "--as", "claude", "--evidence", "-"], "forged"))[1];
+  writeFileSync(forged, readFileSync(forged, "utf8").replace(/"(before|after)":"v1:[0-9a-f]{64}"/g, `"$1":"v1:${"0".repeat(64)}"`));
+  assert.match(ok(["wait", "--as", "codex", "--timeout", "1"]), /forged\n== evidence: attached, but pair can't read it/);
+  approve();
+
+  // A link target is hashed as bytes: two targets that aren't valid UTF-8 don't decode to the same text.
+  const link = join(root, "link");
+  symlinkSync(Buffer.from([0xfe]), link);
+  ok(["test", "true"]);
+  rmSync(link);
+  symlinkSync(Buffer.from([0xff]), link);
+  assert.match(run(["send", "request", "--as", "claude", "--evidence", "-"], "link").out, /no pair test run started/);
+  rmSync(link);
+
+  // The command's status stands even when it removes the directory it ran in; one argument is one command.
+  mkdirSync(join(root, "build"));
+  const removed = spawnSync("node", [CLI, "test", "rmdir ../build && exit 7"], { cwd: join(root, "build"), env, encoding: "utf8" });
+  assert.equal(removed.status, 7, removed.stderr);
+  assert.match(removed.stderr, /^pair: recorded exit 7 /m);
+  assert.match(run(["test", "--", "node", "-e", "process.exit(7)"]).out, /pair test takes the command as one quoted argument/);
+  assert.match(run(["test", "echo", "two words"]).out, /pair test takes the command as one quoted argument/);
+
+  // Git doesn't show changes to an assume-unchanged file, so pair records nothing.
+  git("update-index", "--assume-unchanged", "a.txt");
+  assert.match(ok(["test", "true"]), /not recorded as evidence: a file is marked assume-unchanged or skip-worktree/);
+  git("update-index", "--no-assume-unchanged", "a.txt");
+  // Nor with a submodule, which can change, or be deinitialized, without a diff from HEAD.
+  git("update-index", "--add", "--cacheinfo", `160000,${spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim()},sub`);
+  git("commit", "-q", "-m", "submodule");
+  assert.match(ok(["test", "true"]), /not recorded as evidence: this repository has a submodule/);
+});
