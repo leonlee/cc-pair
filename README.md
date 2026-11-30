@@ -23,6 +23,8 @@ Features:
   options and open decisions ([Brainstorms](#62-brainstorms)).
 - **Parallel work.** Subagents in their own worktrees, each with its own review loop, up to N
   reviews at once ([Parallel work](#63-parallel-work)).
+- **Test evidence.** `pair test` records a check with a fingerprint of the checkout, so the
+  reviewer can credit it instead of re-running it ([Test evidence](#64-test-evidence)).
 - **Live reviewer settings.** `pair reviewer` changes the reviewer's model or effort without a
   restart ([Changing the reviewer](#35-changing-the-reviewer)).
 - **Worktrees.** One channel per worktree, so pairs run side by side; `pair start --worktree`
@@ -574,6 +576,45 @@ main checkout's `.claude/worktrees/`, based on the default branch rather than th
 and lock them. After the session, check each one's base and changes before opening its PR, then
 `git worktree unlock` and `git worktree remove` it.
 
+<a id="64-test-evidence"></a>
+### 6.4. Test evidence
+
+A reviewer treats the request's Validation as the author's claim, so it often runs the same build
+and tests again, which costs tokens. For a check the author runs with `pair test`, pair keeps the
+result tied to the files it ran on, and the reviewer may credit it instead:
+
+```sh
+pair test 'npm test'          # runs as usual, then records the result
+pair send request --as claude --evidence - <<'EOF'
+…
+EOF
+```
+
+`pair test` runs the command through the platform shell and exits with the status the shell
+returns: for `npm test | tail -5` that's tail's, so don't pipe a check or add `|| true`. It records
+the command, its directory, exit status and time, and a fingerprint of the files Git shows: HEAD,
+plus every changed or untracked file that isn't ignored, with its bytes and exec bit. `--evidence`
+on `pair send request` or `pair send response` attaches, per command, the latest run that started
+from the checkout as it is now: at most 10, failures first. With none, the send fails and nothing
+is sent; without `--evidence`, nothing changes. When the reviewer's `pair wait` delivers the
+message, pair checks the checkout again:
+
+```
+== evidence recorded by pair test · Git-visible files match the checkout now ==
+- exit 0: npm test (in the worktree root, took 2m41s, at 2026-11-30T08:40:12.345Z)
+== next: review it, then: pair send review --verdict approve|changes --as codex <file|-> ==
+```
+
+The reviewer may credit a check whose files match, unless what it's checking depends on what the
+fingerprint doesn't cover: ignored files (build output, dependencies), changes Git doesn't show
+(line endings it normalizes, modes with `core.fileMode` off, filtered files), the toolchain and the
+sandbox. It says which checks it credited and which it ran. Evidence from before a change, from a
+run that changed files, or that pair can't check again counts only as the author's claim, and so
+does a command whose status a pipe or `||` decides. Without a commit, with a submodule, or with
+assume-unchanged or skip-worktree files, pair runs the command but doesn't record it. The attached
+command is copied into the thread, so keep secrets out of it. An older pair on the reviewer's side
+delivers the message without its evidence. Windows should work but isn't tested yet.
+
 <a id="5-worktrees"></a>
 <a id="52-worktrees"></a>
 <a id="6-worktrees-in-manual-mode"></a>
@@ -631,8 +672,9 @@ pair start [AUTHOR_CLI [REVIEWER_CLI]] [--as NAME] [--reviewer NAME] [options] [
 pair stop
 pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
 pair reviewer --timeout SECONDS
-pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--verdict VERDICT] <file|->
+pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <file|->
                              # approve|changes, or continue|complete in a brainstorm
+pair test <command>          # run a check and record its result for send --evidence
 pair wait --as NAME [--timeout seconds]   # default 540; prints "no message … yet"
 pair status
 pair history [thread-id]     # finished threads in this repository's worktrees, or one by any part of its id

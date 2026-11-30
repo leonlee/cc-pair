@@ -137,7 +137,12 @@ When you own the pair loop and finish a task, including integrating any delegate
    EOF
    ```
    Under Validation, give each command you ran and its result in a line, not its full output, and
-   say what you didn't check.
+   say what you didn't check. To let your partner credit a check instead of re-running it, run it
+   with `pair test '<command>'` and add `--evidence` to `pair send request` or `pair send response`:
+   pair attaches the latest result of each command run on the checkout as it is now. Run checks again
+   after you change files. Don't pipe a check or add `|| true`: pair records the status the shell
+   returns, which for `npm test | tail -5` is tail's. The command is copied into the thread, so keep
+   secrets out of it.
    A spec, plan or design doc goes the same way, in any format: a Markdown plan, an OpenSpec change,
    an ADR. Under Files, list its paths and the commit they're at, or say they're uncommitted. If the
    format has its own validator, such as `openspec validate`, run it first and include the result.
@@ -184,6 +189,13 @@ Loop: wait for a message (see How to wait), review, send your review, then wait 
 
 - On a request, read the listed files in the repo and review the change. In your review, say which
   checks you ran yourself, and treat the request's Validation as the author's claim, not yours.
+- On a request or response where pair lists checks under `== evidence recorded by pair test` and
+  says `Git-visible files match the checkout now`, those checks ran on the files you're reviewing.
+  You may credit them instead of re-running them, unless what you're checking depends on what they
+  don't cover: ignored files, changes Git doesn't show, dependencies, the toolchain or the sandbox.
+  Say which checks you credited and which you ran. Evidence pair marks stale, unverified or
+  unavailable, a run pair says doesn't count, and a command whose status a pipe or `||` decides
+  (`npm test | tail -5`) count only as the author's claim.
 - On a request to review a spec or plan, review the document, not code. Look for requirements that
   are ambiguous or contradict each other, missing edge cases and error handling, acceptance criteria
   that can't be tested, scope beyond or short of the stated goal, and plans the current code can't
