@@ -5,11 +5,14 @@
 - `pair test <command>` runs a check, such as a build or tests, and records its exit status with a
   fingerprint of the files Git shows: HEAD, plus every changed or untracked file that isn't ignored.
   `pair send request` or `pair send response` with `--evidence` attaches, per command, the latest
-  run that started from the checkout as it is now. When the reviewer's `pair wait` delivers the
-  message, pair checks the checkout again and says whether it still matches. The instructions let a
-  reviewer credit a matching check instead of re-running it, unless it depends on what the
-  fingerprint doesn't cover (ignored files, changes Git doesn't show, dependencies, the toolchain or
-  the sandbox). Without `--evidence`, nothing changes.
+  run that started from the checkout as it is now, at most 10, failures first. When the reviewer's
+  `pair wait` delivers the message, pair marks its header `with evidence`, shows the runs under it,
+  before the message, checks the checkout again and says whether it still matches. The instructions let a reviewer credit a
+  matching check instead of re-running it, unless it depends on what the fingerprint doesn't cover
+  (ignored files, changes Git doesn't show, dependencies, the toolchain or the sandbox), or a pipe or
+  `||` decides its status. pair checks the files, not the results, which the author reports: evidence
+  saves re-running checks between partners that trust each other, and doesn't prove them. Without
+  `--evidence`, nothing changes.
 - In manual mode, `pair send request` warns when the reviewer doesn't wait or get notified on this
   worktree's channel but does on another worktree's of the same repository, naming it: an author
   working in its own worktree sent from there by mistake, so the request never reached its

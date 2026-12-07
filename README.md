@@ -597,18 +597,29 @@ plus every changed or untracked file that isn't ignored, with its bytes and exec
 on `pair send request` or `pair send response` attaches, per command, the latest run that started
 from the checkout as it is now: at most 10, failures first. With none, the send fails and nothing
 is sent; without `--evidence`, nothing changes. When the reviewer's `pair wait` delivers the
-message, pair checks the checkout again:
+message, pair marks its header `with evidence`, shows the runs under it, closed before the
+message, and checks the checkout again:
 
 ```
-== evidence recorded by pair test · Git-visible files match the checkout now ==
+== pair: request from claude · claude-to-codex · round 1 · with evidence ==
+== evidence recorded by the author's pair test · Git-visible files match the checkout now ==
 - exit 0: npm test (in the worktree root, took 2m41s, at 2026-11-30T08:40:12.345Z)
+== end of evidence ==
+## Summary
+…
 == next: review it, then: pair send review --verdict approve|changes --as codex <file|-> ==
 ```
 
 The reviewer may credit a check whose files match, unless what it's checking depends on what the
 fingerprint doesn't cover: ignored files (build output, dependencies), changes Git doesn't show
 (line endings it normalizes, modes with `core.fileMode` off, filtered files), the toolchain and the
-sandbox. It says which checks it credited and which it ran. Evidence from before a change, from a
+sandbox. It says which checks it credited and which it ran. pair checks the files the runs started
+from, not their results: the author's pair records them in the channel, which the author can write.
+So evidence saves re-running checks between partners that trust each other: it catches evidence
+that's stale or from another checkout, but can't tell whether a reported result is wrong or forged,
+and a reviewer that needs proof runs the check itself. Only the block that pair's header announces
+counts; anything else that looks like evidence is the message's own text. Evidence from before a
+change, from a
 run that changed files, or that pair can't check again counts only as the author's claim, and so
 does a command whose status a pipe or `||` decides. Without a commit, with a submodule, or with
 assume-unchanged or skip-worktree files, pair runs the command but doesn't record it. The attached

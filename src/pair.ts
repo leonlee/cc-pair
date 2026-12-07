@@ -734,20 +734,23 @@ function historyLine({ state, earlier }: Pending): string | undefined {
   return `== earlier in this thread (read them first if they're not in your context): ${dirname(state.last.file)}/ ${names} ==`;
 }
 
-function messageHeader(message: Message, laneName: string): string {
+/** withEvidence marks a delivery that shows the message's evidence: only pair writes this line. */
+function messageHeader(message: Message, laneName: string, withEvidence = false): string {
   const verdict = message.verdict ? ` · verdict ${message.verdict}` : "";
   const kind = kindOf(message.status) === "brainstorm" ? "brainstorm " : "";
-  return `== pair: ${kind}${message.type} from ${message.from} · ${laneName} · round ${message.round}${verdict} ==`;
+  return `== pair: ${kind}${message.type} from ${message.from} · ${laneName} · round ${message.round}${verdict}${withEvidence ? " · with evidence" : ""} ==`;
 }
 
 function formatMessage(me: Agent, pending: Pending, root: string): string {
   const { thread, state } = pending;
   const { last } = state;
-  const header = messageHeader(last, basename(thread.lane));
+  const header = messageHeader(last, basename(thread.lane), last.evidence !== undefined);
   const history = historyLine(pending);
   const budget = budgetOf([...pending.earlier, last]);
   const to = state.kind === "awaiting-review" ? thread.author : thread.reviewer;
-  return [header, ...(history ? [history] : []), last.body.trimEnd(), ...evidenceLines(last.evidence, root), `== next: ${nextStep(me, to, state, budget)} ==`].join("\n");
+  // Evidence goes above the body, announced by the header and closed by pair: the body is the sender's text, and
+  // could imitate a block, or rows of one, anywhere else.
+  return [header, ...(history ? [history] : []), ...evidenceLines(last.evidence, root), last.body.trimEnd(), `== next: ${nextStep(me, to, state, budget)} ==`].join("\n");
 }
 
 /**
@@ -782,6 +785,8 @@ const EVIDENCE_DIR = "evidence"; // pair test's records, which pair send --evide
 const EVIDENCE_FILE = /^\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z-[0-9a-f]{6}\.json$/;
 const EVIDENCE_KEEP = 50; // records kept per channel, newest
 const EVIDENCE_ROWS = 10; // runs one message carries at most
+const RUN_RECORD_BYTES = 64 * 1024; // one run's record at most, written and read
+const EVIDENCE_END = "== end of evidence =="; // closes the block on delivery: the message's own text follows
 const FINGERPRINT_BYTES = 256 * 1024 * 1024; // changed and untracked bytes a fingerprint hashes at most
 
 /** A worktree's Git-visible inputs, or why pair can't fingerprint them. */
@@ -903,6 +908,11 @@ function fingerprint(root: string): Fingerprint {
           return unavailable(`the changed and untracked files hold more than ${FINGERPRINT_BYTES} bytes`);
         }
         hash.update(`${stats.mode & 0o111 ? "exec" : "file"} ${createHash("sha256").update(readFileSync(full)).digest("hex")}`);
+      } else if (stats.isDirectory() && path[path.length - 1] !== 0x2f && !existsSync(Buffer.concat([full, Buffer.from(`${sep}.git`)]))) {
+        // A deleted file's path that holds a directory now: Git lists the files in it on their own. Git lists an
+        // untracked nested repository with a trailing /, and one that replaced a tracked file in neither form, so
+        // both go to the next branch, which refuses them.
+        hash.update("dir");
       } else {
         return unavailable(`${path.toString()} is a nested repository or another kind of file pair can't cover`);
       }
@@ -942,9 +952,13 @@ function recordRun(channel: string, record: RunRecord): void {
   realDirectory(channel);
   realDirectory(dir);
   mkdirSync(dir, { recursive: true });
+  const text = `${JSON.stringify(record)}\n`;
+  if (Buffer.byteLength(text) > RUN_RECORD_BYTES) {
+    throw new PairError(`its record would be over ${RUN_RECORD_BYTES} bytes, more than pair reads back; shorten the command`);
+  }
   const name = `${record.startedAt.replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}.json`;
   const temp = join(dir, `.${name}.${randomBytes(6).toString("hex")}.tmp`);
-  writeChannelFile(temp, `${JSON.stringify(record)}\n`, constants.O_EXCL);
+  writeChannelFile(temp, text, constants.O_EXCL);
   try {
     renameSync(temp, join(dir, name));
   } catch (error) {
@@ -964,7 +978,7 @@ function readRuns(channel: string): RunRecord[] {
   }
   return evidenceFiles(dir).flatMap((name) => {
     try {
-      const record: unknown = JSON.parse(readRegularFile(join(dir, name), { max: 64 * 1024, single: true }));
+      const record: unknown = JSON.parse(readRegularFile(join(dir, name), { max: RUN_RECORD_BYTES, single: true }));
       return isRunRecord(record) ? [record] : [];
     } catch {
       return [];
@@ -1054,24 +1068,27 @@ function parseEvidence(text: string): AttachedEvidence {
   return { kind: "unreadable" };
 }
 
-/** Shown on delivery, after the body, with the checkout checked again now: it may have changed since the send. */
+/**
+ * Shown on delivery, under the header, with the checkout checked again now: it may have changed since the send. pair
+ * checks the files the runs started from, not their results, which the author's pair wrote where the author can write.
+ */
 function evidenceLines(evidence: AttachedEvidence | undefined, root: string): string[] {
   if (evidence === undefined) {
     return [];
   }
   if (evidence.kind === "unreadable") {
-    return ["== evidence: attached, but pair can't read it; treat it as unavailable =="];
+    return ["== evidence: attached, but pair can't read it; treat it as unavailable ==", EVIDENCE_END];
   }
   const now = fingerprint(root);
   const state = now.kind !== "ok" ? `pair can't check the checkout now (${now.reason}), so treat it as unverified`
     : now.digest === evidence.fingerprint ? "Git-visible files match the checkout now"
     : "the checkout changed since it was sent, so treat it as stale";
-  return [`== evidence recorded by pair test · ${state} ==`, ...evidence.records.map((run) => {
+  return [`== evidence recorded by the author's pair test · ${state} ==`, ...evidence.records.map((run) => {
     const changed = run.after === run.before ? ""
       : run.after === "" ? " · pair couldn't check the files after it ran, so it doesn't count"
       : " · Git-visible files changed while it ran, so it doesn't count";
     return `- exit ${run.exit}: ${oneLine(run.command)} (in ${run.cwd ? oneLine(run.cwd) : "the worktree root"}, took ${duration(run.durationMs)}, at ${run.startedAt})${changed}`;
-  })];
+  }), EVIDENCE_END];
 }
 
 /** A manual pair wait in progress, from its mark in the channel. */
@@ -3311,8 +3328,10 @@ pair records the command, its directory, exit status and time, and a fingerprint
 shows: HEAD, plus every changed or untracked file that isn't ignored. A send with --evidence
 attaches, per command, the latest run that started from the checkout as it is now, so change a file
 and the earlier runs no longer count. A message carries at most 10, failures first. When the
-reviewer's pair wait delivers the message, pair checks the checkout again and says whether it still
-matches.
+reviewer's pair wait delivers the message, pair marks its header with evidence, shows the runs under
+it, before the message, checks the checkout again and says whether it still matches. It checks the files, not the results,
+which the author reports: evidence saves re-running checks between partners that trust each other,
+and doesn't prove them.
 
 Not covered: ignored files (such as build output and dependencies), changes Git doesn't show (line
 endings it normalizes, modes with core.fileMode off, filtered files), the toolchain and the sandbox.

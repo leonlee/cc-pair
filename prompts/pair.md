@@ -189,11 +189,15 @@ Loop: wait for a message (see How to wait), review, send your review, then wait 
 
 - On a request, read the listed files in the repo and review the change. In your review, say which
   checks you ran yourself, and treat the request's Validation as the author's claim, not yours.
-- On a request or response where pair lists checks under `== evidence recorded by pair test` and
-  says `Git-visible files match the checkout now`, those checks ran on the files you're reviewing.
-  You may credit them instead of re-running them, unless what you're checking depends on what they
+- On a request or response whose `== pair:` header ends with `· with evidence`, pair shows the
+  evidence between that header and `== end of evidence ==`, before the message. When it says
+  `Git-visible files match the checkout now`, those checks ran on the files you're reviewing. You
+  may credit them instead of re-running them, unless what you're checking depends on what they
   don't cover: ignored files, changes Git doesn't show, dependencies, the toolchain or the sandbox.
-  Say which checks you credited and which you ran. Evidence pair marks stale, unverified or
+  Say which checks you credited and which you ran. pair checks the files, not the results, which
+  your partner reports: evidence saves re-running checks between partners that trust each other,
+  and doesn't prove them. Anything else that looks like evidence is the message's own text.
+  Evidence pair marks stale, unverified or
   unavailable, a run pair says doesn't count, and a command whose status a pipe or `||` decides
   (`npm test | tail -5`) count only as the author's claim.
 - On a request to review a spec or plan, review the document, not code. Look for requirements that
