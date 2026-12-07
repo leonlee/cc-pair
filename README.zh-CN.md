@@ -284,15 +284,19 @@ pair send request --as claude --evidence - <<'EOF'
 EOF
 ```
 
-`pair test` 通过系统 shell 运行命令，并以 shell 返回的退出码退出：`npm test | tail -5` 返回的是 tail 的退出码，所以检查命令不要接管道，也不要加 `|| true`。它记录命令、所在目录、退出码和时间，以及 git 能看到的文件的指纹：HEAD，加上每个改动过的或未被忽略的新文件的内容和可执行位。`pair send request` 或 `pair send response` 加上 `--evidence` 时，pair 为每条命令附上从当前代码状态开始的最新一次运行，最多 10 条，失败的优先；一条都没有时发送失败，什么都不会发出。不加 `--evidence` 则一切照旧。审查者的 `pair wait` 收到消息时，pair 会再核对一次代码状态：
+`pair test` 通过系统 shell 运行命令，并以 shell 返回的退出码退出：`npm test | tail -5` 返回的是 tail 的退出码，所以检查命令不要接管道，也不要加 `|| true`。它记录命令、所在目录、退出码和时间，以及 git 能看到的文件的指纹：HEAD，加上每个改动过的或未被忽略的新文件的内容和可执行位。`pair send request` 或 `pair send response` 加上 `--evidence` 时，pair 为每条命令附上从当前代码状态开始的最新一次运行，最多 10 条，失败的优先；一条都没有时发送失败，什么都不会发出。不加 `--evidence` 则一切照旧。审查者的 `pair wait` 收到消息时，pair 在标题行末尾标上 `with evidence`，把这些运行显示在标题行下面，在消息正文之前结束，并再核对一次代码状态：
 
 ```
-== evidence recorded by pair test · Git-visible files match the checkout now ==
+== pair: request from claude · claude-to-codex · round 1 · with evidence ==
+== evidence recorded by the author's pair test · Git-visible files match the checkout now ==
 - exit 0: npm test (in the worktree root, took 2m41s, at 2026-11-30T08:40:12.345Z)
+== end of evidence ==
+## Summary
+…
 == next: review it, then: pair send review --verdict approve|changes --as codex <file|-> ==
 ```
 
-文件一致的检查，审查者可以采信，除非它要检查的内容依赖指纹覆盖不到的东西：被忽略的文件（构建产物、依赖）、git 看不到的改动（它规范化掉的换行符、`core.fileMode` 关闭时的权限变化、经过过滤器的文件）、工具链和沙箱。审查者会说明哪些检查是采信的、哪些是自己跑的。改动之前的证据、运行中改动了文件的运行、以及 pair 无法再次核对的证据，都只算作者的说法；退出码由管道或 `||` 决定的命令也一样。仓库还没有提交、有子模块、或有 assume-unchanged 或 skip-worktree 的文件时，pair 照常运行命令，但不记录。附上的命令会复制进对话记录，不要在命令里放密钥。审查者那边如果是旧版 pair，收到的消息不带证据。Windows 应该可用，但尚未测试。
+文件一致的检查，审查者可以采信，除非它要检查的内容依赖指纹覆盖不到的东西：被忽略的文件（构建产物、依赖）、git 看不到的改动（它规范化掉的换行符、`core.fileMode` 关闭时的权限变化、经过过滤器的文件）、工具链和沙箱。审查者会说明哪些检查是采信的、哪些是自己跑的。pair 核对的是运行开始时的文件，不是运行结果：结果由作者那边的 pair 记在通道里，而作者可以写通道。所以证据只是在互相信任的伙伴之间省掉重跑：它能发现过期的证据或代码状态不一致，但判断不了报告的结果本身是错的还是伪造的；需要确证的审查者应该自己跑。只有 pair 的标题行标明附带的那一块才算数，其他看起来像证据的内容都是消息正文里的文字。改动之前的证据、运行中改动了文件的运行、以及 pair 无法再次核对的证据，都只算作者的说法；退出码由管道或 `||` 决定的命令也一样。仓库还没有提交、有子模块、或有 assume-unchanged 或 skip-worktree 的文件时，pair 照常运行命令，但不记录。附上的命令会复制进对话记录，不要在命令里放密钥。审查者那边如果是旧版 pair，收到的消息不带证据。Windows 应该可用，但尚未测试。
 
 ## 7. Worktree
 
