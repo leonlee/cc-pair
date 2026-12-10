@@ -596,11 +596,11 @@ EOF
 returns: for `npm test | tail -5` that's tail's, so don't pipe a check or add `|| true`. It records
 the command, its directory, exit status and time, and a fingerprint of the files Git shows: HEAD,
 plus every changed or untracked file that isn't ignored, with its bytes and exec bit. `--evidence`
-on `pair send request` or `pair send response` attaches, per command, the latest run that started
-from the checkout as it is now: at most 10, failures first. With none, the send fails and nothing
-is sent; without `--evidence`, nothing changes. When the reviewer's `pair wait` delivers the
-message, pair marks its header `with evidence`, shows the runs under it, closed before the
-message, and checks the checkout again:
+on `pair send request` or `pair send response` attaches, per command and directory, the latest run
+that started from the checkout as it is now: at most 10, runs that don't count as a pass first. With
+none, the send fails and nothing is sent; without `--evidence`, nothing changes. When the
+reviewer's `pair wait` delivers the message, pair marks its header `with evidence`, shows the runs
+under it, closed before the message, and checks the checkout again:
 
 ```
 == pair: request from claude · claude-to-codex · round 1 · with evidence ==
@@ -708,7 +708,7 @@ who runs a manual `pair wait` there, and the auto session:
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.10.0
+version: claude-codex-pair 0.12.0
 claude-to-codex: brainstorm awaiting-review (round 1, codex's turn)
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -716,7 +716,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.10.0
+auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.12.0
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   reviewer for thread 2026-11-06T05-19-31-945Z-da0bac: model CLI default (ran gpt-6.1-sol) · effort CLI default (ran xhigh)

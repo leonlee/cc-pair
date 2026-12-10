@@ -2194,7 +2194,7 @@ test("pair test records a check, and send --evidence attaches the latest runs on
   assert.match(ok(["test", "git update-index --assume-unchanged a.txt"]), /recorded, but pair couldn't check the files after it ran \(a file is marked assume-unchanged/);
   git("update-index", "--no-assume-unchanged", "a.txt");
   for (let n = 1; n <= 9; n++) ok(["test", `true ${n}`]);
-  assert.match(ok(["send", "request", "--as", "claude", "--evidence", "-"], "many"), /^attached: evidence from 10 pair test runs \(2 more left out: a message carries at most 10, failures first\)$/m);
+  assert.match(ok(["send", "request", "--as", "claude", "--evidence", "-"], "many"), /^attached: evidence from 10 pair test runs \(2 more left out: a message carries at most 10, runs that don't count as a pass first\)$/m);
   const many = ok(["wait", "--as", "codex", "--timeout", "1"]);
   const rows = /== evidence recorded by the author's pair test · Git-visible files match the checkout now ==\n((?:- .*\n)+)== end of evidence ==\nmany\n== next:/.exec(many)?.[1].trimEnd().split("\n");
   assert.equal(rows?.length, 10, many);

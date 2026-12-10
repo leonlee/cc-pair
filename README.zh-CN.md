@@ -284,7 +284,7 @@ pair send request --as claude --evidence - <<'EOF'
 EOF
 ```
 
-`pair test` 通过系统 shell 运行命令，并以 shell 返回的退出码退出：`npm test | tail -5` 返回的是 tail 的退出码，所以检查命令不要接管道，也不要加 `|| true`。它记录命令、所在目录、退出码和时间，以及 git 能看到的文件的指纹：HEAD，加上每个改动过的或未被忽略的新文件的内容和可执行位。`pair send request` 或 `pair send response` 加上 `--evidence` 时，pair 为每条命令附上从当前代码状态开始的最新一次运行，最多 10 条，失败的优先；一条都没有时发送失败，什么都不会发出。不加 `--evidence` 则一切照旧。审查者的 `pair wait` 收到消息时，pair 在标题行末尾标上 `with evidence`，把这些运行显示在标题行下面，在消息正文之前结束，并再核对一次代码状态：
+`pair test` 通过系统 shell 运行命令，并以 shell 返回的退出码退出：`npm test | tail -5` 返回的是 tail 的退出码，所以检查命令不要接管道，也不要加 `|| true`。它记录命令、所在目录、退出码和时间，以及 git 能看到的文件的指纹：HEAD，加上每个改动过的或未被忽略的新文件的内容和可执行位。`pair send request` 或 `pair send response` 加上 `--evidence` 时，pair 为每个目录下的每条命令附上从当前代码状态开始的最新一次运行，最多 10 条，不算通过的运行优先；一条都没有时发送失败，什么都不会发出。不加 `--evidence` 则一切照旧。审查者的 `pair wait` 收到消息时，pair 在标题行末尾标上 `with evidence`，把这些运行显示在标题行下面，在消息正文之前结束，并再核对一次代码状态：
 
 ```
 == pair: request from claude · claude-to-codex · round 1 · with evidence ==
@@ -348,7 +348,7 @@ pair help [command]
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.10.0
+version: claude-codex-pair 0.12.0
 claude-to-codex: idle
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -356,7 +356,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.10.0
+auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.12.0
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   last round: thread 2026-11-06T05-19-31-945Z-da0bac · verdict approve · finished 14:57:39, took 2m7s · tokens 545.1K in (85% cached), 3.8K out
