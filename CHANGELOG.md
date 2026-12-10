@@ -1,33 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 (2026-12-10)
 
-- In manual mode, `pair send` warns when the recipient registered a Codex session for
-  notifications but no listener is on record for it, so pair likely can't wake it and the message
-  may wait until it checks pair: `pair_listen` hasn't run since it registered (under
-  `approval_policy = "never"`, Codex refuses it unless the tool is already approved), or pair let go
-  of it after Codex closed the session. `pair status` says the same of that session in place of
-  "listener recovery not armed".
+- `pair test <command>` runs a check, such as a build or tests, and records its exit status with a
+  fingerprint of the files Git shows: HEAD, plus every changed or untracked file that isn't ignored.
+  `pair send request` or `pair send response` with `--evidence` attaches, per command and directory,
+  the latest run that started from the checkout as it is now, at most 10, runs that don't count as a
+  pass first. When the reviewer's `pair wait` delivers the message, pair marks its header
+  `with evidence`, shows the runs under it, before the message, checks the checkout again and says
+  whether it still matches. The instructions let a reviewer credit a matching check instead of
+  re-running it, unless it depends on what the fingerprint doesn't cover (ignored files, changes Git
+  doesn't show, dependencies, the toolchain or the sandbox), or a pipe or `||` decides its status.
+  pair checks the files, not the results, which the author reports: evidence saves re-running checks
+  between partners that trust each other, and doesn't prove them. Without `--evidence`, nothing
+  changes.
+- In manual mode, `pair send request` warns when the reviewer neither waits nor has a Codex
+  registration on this worktree's channel but does on another worktree's of the same repository,
+  naming it: an author working in its own worktree sent from there by mistake, so the request never
+  reached its reviewer. `pair wait` now marks its channel while it runs (refreshed every 30 seconds;
+  a mark older than 90 seconds doesn't count), and `pair status` shows who is waiting (`waiting:`,
+  and `waiting` in `--json`).
+- In manual mode, `pair send` warns when the recipient registered a Codex session for notifications,
+  doesn't wait on the channel, and has no listener on record for that session, so pair likely can't
+  wake it and the message may wait until it checks pair: `pair_listen` hasn't run since it
+  registered (under `approval_policy = "never"`, Codex refuses it unless the tool is already
+  approved), or pair let go of it after Codex closed the session. `pair status` says the same of
+  that session in place of "listener recovery not armed".
 - A Codex session that runs `pair register` again keeps its listener's recovery: the listener's
   record moves to the new registration. Before, the record stayed with the old one, so pair status
   said recovery wasn't armed, and a restarted `pair mcp` couldn't take the listener over.
-- `pair test <command>` runs a check, such as a build or tests, and records its exit status with a
-  fingerprint of the files Git shows: HEAD, plus every changed or untracked file that isn't ignored.
-  `pair send request` or `pair send response` with `--evidence` attaches, per command, the latest
-  run that started from the checkout as it is now, at most 10, failures first. When the reviewer's
-  `pair wait` delivers the message, pair marks its header `with evidence`, shows the runs under it,
-  before the message, checks the checkout again and says whether it still matches. The instructions let a reviewer credit a
-  matching check instead of re-running it, unless it depends on what the fingerprint doesn't cover
-  (ignored files, changes Git doesn't show, dependencies, the toolchain or the sandbox), or a pipe or
-  `||` decides its status. pair checks the files, not the results, which the author reports: evidence
-  saves re-running checks between partners that trust each other, and doesn't prove them. Without
-  `--evidence`, nothing changes.
-- In manual mode, `pair send request` warns when the reviewer doesn't wait or get notified on this
-  worktree's channel but does on another worktree's of the same repository, naming it: an author
-  working in its own worktree sent from there by mistake, so the request never reached its
-  reviewer. `pair wait` now marks its channel while it runs (refreshed every 30 seconds; a mark
-  older than 90 seconds doesn't count), and `pair status` shows who is waiting (`waiting:`, and
-  `waiting` in `--json`).
 - `pair uninit` says when git tracks the pair instructions it removed, so git status shows changes
   to those files afterwards, naming each file as git does (through a link such as `AGENTS.md` ->
   `CLAUDE.md`, the file linked to). Check the diff and stage only the changes you mean to commit;

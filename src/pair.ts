@@ -3354,12 +3354,12 @@ exits with its status. That's the status the shell returns, so don't pipe the ch
 
 pair records the command, its directory, exit status and time, and a fingerprint of the files Git
 shows: HEAD, plus every changed or untracked file that isn't ignored. A send with --evidence
-attaches, per command, the latest run that started from the checkout as it is now, so change a file
-and the earlier runs no longer count. A message carries at most 10, failures first. When the
-reviewer's pair wait delivers the message, pair marks its header with evidence, shows the runs under
-it, before the message, checks the checkout again and says whether it still matches. It checks the files, not the results,
-which the author reports: evidence saves re-running checks between partners that trust each other,
-and doesn't prove them.
+attaches, per command and directory, the latest run that started from the checkout as it is now, so
+change a file and the earlier runs no longer count. A message carries at most 10, runs that don't
+count as a pass first. When the reviewer's pair wait delivers the message, pair marks its header
+with evidence, shows the runs under it, before the message, checks the checkout again and says
+whether it still matches. It checks the files, not the results, which the author reports: evidence
+saves re-running checks between partners that trust each other, and doesn't prove them.
 
 Not covered: ignored files (such as build output and dependencies), changes Git doesn't show (line
 endings it normalizes, modes with core.fileMode off, filtered files), the toolchain and the sandbox.
@@ -3794,7 +3794,7 @@ async function main(argv: string[]): Promise<number> {
         console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, attach?.evidence))}`);
         if (attach?.evidence.kind === "records") {
           const count = attach.evidence.records.length;
-          const left = attach.omitted ? ` (${attach.omitted} more left out: a message carries at most ${EVIDENCE_ROWS}, failures first)` : "";
+          const left = attach.omitted ? ` (${attach.omitted} more left out: a message carries at most ${EVIDENCE_ROWS}, runs that don't count as a pass first)` : "";
           console.log(`attached: evidence from ${count} pair test ${count === 1 ? "run" : "runs"}${left}`);
         }
         recordWorktree(channel, root);
