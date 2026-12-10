@@ -228,7 +228,7 @@ Codex 不会轮询（每次检查都要调用一次模型），而是由 pair �
 codex mcp add --env 'PAIR_CODEX=/opt/homebrew/bin/codex' pair -- '/path/to/node_modules/claude-codex-pair/dist/pair.js' mcp
 ```
 
-之后 Codex 会运行 `pair register` 并调用 `pair_listen` 工具来等待。说 “stop as reviewer”（或 `pair unregister`）即停止唤醒。细节见英文版 [§5.1](README.md#51-waking-codex)。
+之后 Codex 会运行 `pair register` 并调用 `pair_listen` 工具来等待。说 “stop as reviewer”（或 `pair unregister`）即停止唤醒。细节见英文版 [§5.1](README.md#51-waking-codex)。Codex 的审批策略设为 `never` 时，除非这个工具已被批准，否则它会拒绝调用 `pair_listen`，pair 就叫不醒它。已注册的会话如果没有监听记录（`pair_listen` 没有运行过，或者会话关闭后 pair 已停止监听），`pair status` 会说明 pair 很可能叫不醒这个会话，`pair send` 也会警告：消息可能要等对方检查 pair 才会被看到。自动模式不需要 `pair_listen`，不受影响。
 
 ## 6. 工作流
 

@@ -431,8 +431,10 @@ it is pending, the server runs `codex queue` with a fixed note that never contai
 - Codex passes MCP servers only a few environment variables. `init` adds `PAIR_HOME` and
   `XDG_STATE_HOME` to the command when set; after changing them, run `codex mcp remove pair` and add
   the server again.
-- `pair_listen` needs MCP tool approval: the `never` approval policy is unsupported. With
-  `on-request`, approve the first call.
+- `pair_listen` needs MCP tool approval: under the `never` approval policy, Codex refuses it unless
+  the tool is already approved. With `on-request`, approve the first call. When no listener is on
+  record for a registered session, `pair status` says pair likely can't wake it, and `pair send`
+  warns that the message may wait until it checks pair. Auto mode doesn't need `pair_listen`.
 - Notifications stop after `pair unregister --as <its name>` ("stop as reviewer"), or when Codex's background service
   unloads the session, about 1–2 minutes after its last window closes. A message in that gap still
   starts a turn with no window attached.

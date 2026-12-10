@@ -1171,6 +1171,22 @@ function listensOn(channel: string, name: Agent): boolean {
   }
 }
 
+// A registered Codex session without a listener record. A listener whose record pair couldn't write is the exception.
+const NOT_LISTENING = `no listener is on record for it, so pair likely can't wake it: pair_listen hasn't run since it registered (under approval_policy "never", Codex refuses it unless the tool is already approved), or pair let go of it after Codex closed that session`;
+
+/** A message for a participant that registered for notifications, but that pair can't wake, and that doesn't wait. */
+function unwokenWarning(channel: string, partner: Agent): string | undefined {
+  try {
+    if (liveWaiters(channel).some((waiter) => waiter.name === partner)) return undefined;
+    const registration = readRegistration(channel, partner);
+    if (!registration || existsSync(listenerRecordPath(channel, partner, registration))) return undefined;
+    return `pair: warning: ${partner} registered session ${registration.thread} for notifications, but ${NOT_LISTENING}. `
+      + `Then this message waits until ${partner} checks pair: ask it to, and to call pair_listen again once that's fixed.`;
+  } catch {
+    return undefined; // a corrupt registration is status's to report
+  }
+}
+
 /**
  * A request sent where its reviewer doesn't listen, while it listens in another worktree of this repository, most
  * likely went to the wrong checkout: an agent working in its own worktree sent from there.
@@ -1637,11 +1653,23 @@ function tick(thread: string, watch: Watch, watches: Map<string, Watch>): void {
     return;
   }
   try {
-    if (readRegistration(watch.channel, watch.name)?.thread !== thread) {
+    const registration = readRegistration(watch.channel, watch.name);
+    if (registration?.thread !== thread) {
       watches.delete(thread);
       if (watch.record) rmSync(watch.record, { force: true }); // its own generation: never a newer registration's
       logListen(watch.channel, `stopped notifying ${thread}: it is no longer the registered session`);
       return;
+    }
+    // The same session registered again, and this listener goes on: its record moves to the new registration.
+    // Recovery removes the old one, a stale generation now.
+    if (watch.record && watch.record !== listenerRecordPath(watch.channel, watch.name, registration)) {
+      watch.record = undefined;
+      try {
+        watch.record = writeListenerRecord(watch.channel, watch.name, registration);
+        watch.refreshedAt = Date.now();
+      } catch {
+        // unrecorded: status and send say pair likely can't wake it
+      }
     }
     if (watch.record && Date.now() - (watch.refreshedAt ?? 0) >= RECOVER_MS) {
       watch.refreshedAt = Date.now();
@@ -2036,7 +2064,7 @@ function notificationStatus(channel: string): string[] {
     try {
       const current = readRegistration(channel, name);
       if (!current) continue;
-      const armed = existsSync(listenerRecordPath(channel, name, current)) ? "listener recovery armed" : "listener recovery not armed (pair_listen arms it)";
+      const armed = existsSync(listenerRecordPath(channel, name, current)) ? "listener recovery armed" : NOT_LISTENING;
       registrations.push(`session ${current.thread}${name === "codex" ? "" : ` as ${name}`}, registered ${current.registeredAt}, ${armed}`);
     } catch (error) {
       report(error);
@@ -3761,6 +3789,7 @@ async function main(argv: string[]): Promise<number> {
         const partner = partnerFor(me, type);
         // Judged before sending: a waiter here may take the request and leave at once.
         const misdirected = type === "request" && !process.env.PAIR_AUTO_ROLE ? elsewhereWarning(root, channel, partner) : undefined;
+        const unwoken = process.env.PAIR_AUTO_ROLE ? undefined : unwokenWarning(channel, partner);
         const attach = values.evidence ? channelAccess(channel, () => evidenceToAttach(channel, root)) : undefined;
         console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, attach?.evidence))}`);
         if (attach?.evidence.kind === "records") {
@@ -3770,6 +3799,7 @@ async function main(argv: string[]): Promise<number> {
         }
         recordWorktree(channel, root);
         if (misdirected) console.error(forTerminal(misdirected, process.stderr));
+        if (unwoken) console.error(forTerminal(unwoken, process.stderr));
         if (type !== "review" && await managedReview(me) && !(await wait(channel, root, me, 1, sessionLane(me)))) {
           throw new PairError("the managed review finished, but another pair wait already took it; run pair history to read it");
         }
