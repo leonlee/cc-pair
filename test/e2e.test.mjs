@@ -1013,7 +1013,8 @@ test("a claim left by a server that died mid-send is taken over once its lease r
   const thread = "01a13922-c08f-79e3-a41f-6780876fd9c5";
   const { codex, calls } = fakeCodex(root);
   spawnSync("node", [CLI, "register"], { cwd: root, env: { ...env, CODEX_THREAD_ID: thread } });
-  const pending = ok(["send", "request", "--as", "claude", "-"], "req").replace("sent: ", "").trim();
+  // Sent before pair_listen runs, so send also warns that pair can't wake codex yet.
+  const pending = /^sent: (.+)$/m.exec(ok(["send", "request", "--as", "claude", "-"], "req"))[1];
   const { log, claim } = mcpState(root, pending, thread);
   mkdirSync(dirname(claim), { recursive: true });
   writeFileSync(claim, "sending\n"); // a sender that crashed between claiming and queueing
@@ -1046,13 +1047,15 @@ test("a replacement pair mcp notifies a lost listener's session only while Codex
   const daemon = fakeDaemon(root);
   const serverEnv = { ...env, PAIR_CODEX: codex, CODEX_HOME: daemon.home, PAIR_RECOVER_MS: "300" };
   register();
-  assert.match(ok(["status"]), /listener recovery not armed \(pair_listen arms it\)/);
+  assert.match(ok(["status"]), /registered [^\n]*, no listener is on record for it, so pair likely can't wake it: pair_listen hasn't run since it registered \(under approval_policy "never", Codex refuses it unless the tool is already approved\), or pair let go of it after Codex closed that session$/m);
   const replaced = startMcp(serverEnv);
   assert.equal((await replaced.listen(thread)).isError, undefined);
   assert.equal(await replaced.stop(), 0, "Codex replaced this server; its listener record stays");
   assert.match(ok(["status"]), /listener recovery armed/);
 
-  const pending = ok(["send", "request", "--as", "claude", "-"], "req").replace("sent: ", "").trim();
+  const sentOut = ok(["send", "request", "--as", "claude", "-"], "req");
+  assert.doesNotMatch(sentOut, /can't wake it/, "a recorded listener wakes it");
+  const pending = sentOut.replace("sent: ", "").trim();
   const { channel, log } = mcpState(root, pending, thread);
   const records = join(root, "state", "pair", basename(channel), "listeners");
   const server = startMcp(serverEnv);
@@ -1072,6 +1075,7 @@ test("a replacement pair mcp notifies a lost listener's session only while Codex
     daemon.state.loaded = []; // the session closed
     await until(() => readFileSync(log, "utf8").includes(`let go of the listener for ${thread}`), "a recovered session seen closed is let go");
     assert.deepEqual(readdirSync(records), [], "its record goes with it");
+    assert.match(ok(["status"]), /no listener is on record for it, so pair likely can't wake it/, "status says a let-go session can't be woken");
     daemon.state.loaded = [thread]; // reopened right away, without pair_listen
     ok(["send", "review", "--as", "codex", "--verdict", "changes", "-"], "### F1");
     ok(["send", "response", "--as", "claude", "-"], "### F1 fixed");
@@ -1079,7 +1083,7 @@ test("a replacement pair mcp notifies a lost listener's session only while Codex
     assert.equal(calls().length, 1, "a session seen closed must call pair_listen itself, however soon it is reopened");
 
     register(); // the same session again: a new registration, whose record pair_listen writes
-    assert.match(ok(["status"]), /listener recovery not armed/);
+    assert.match(ok(["status"]), /, no listener is on record for it/);
     assert.equal((await server.listen(thread)).isError, undefined);
     assert.equal(readdirSync(records).length, 1);
     await until(() => calls().length === 2, "a listener armed by pair_listen doesn't need the daemon");
@@ -2294,4 +2298,56 @@ test("pair test records a check, and send --evidence attaches the latest runs on
   git("update-index", "--add", "--cacheinfo", `160000,${spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).stdout.trim()},sub`);
   git("commit", "-q", "-m", "submodule");
   assert.match(ok(["test", "true"]), /not recorded as evidence: this repository has a submodule/);
+});
+
+test("in manual mode, send says when a registered Codex session likely can't be woken: no listener is on record for it", async () => {
+  const { root, env, ok, run } = sandbox();
+  const codexThread = "01a13922-c08f-79e3-a41f-6780876fd9c5";
+  const claudeThread = "01a13927-c08f-79e3-a41f-6780876fd9c5";
+  const registerAs = (name, thread) => assert.equal(spawnSync("node", [CLI, "register", "--as", name], { cwd: root, env: { ...env, CODEX_THREAD_ID: thread } }).status, 0);
+  const channel = ok(["status"]).split("\n")[0].replace("channel: ", "");
+  registerAs("codex", codexThread);
+  // A codex that waits gets the message anyway: no warning.
+  const waiter = spawn("node", [CLI, "wait", "--as", "codex", "--timeout", "30"], { cwd: root, env, stdio: "ignore" });
+  const exited = new Promise((resolve) => waiter.once("exit", resolve));
+  await until(() => waitMarks(channel).length === 1, "codex waits");
+  const request = ok(["send", "request", "--as", "claude", "-"], "req");
+  assert.doesNotMatch(request, /can't wake it/);
+  assert.equal(await exited, 0);
+  // Nor in auto mode, where pair starts the reviewer: here its review, for a claude registered but not listening.
+  registerAs("claude", claudeThread);
+  const review = spawnSync("node", [CLI, "send", "review", "--as", "codex", "--verdict", "changes", "-"], {
+    cwd: root, input: "### F1", encoding: "utf8",
+    env: { ...env, PAIR_AUTO_ROLE: "reviewer", PAIR_AGENT: "codex", PAIR_AUTO_MESSAGE: request.replace("sent: ", "").trim() },
+  });
+  assert.equal(review.status, 0, review.stderr);
+  assert.doesNotMatch(review.stdout + review.stderr, /can't wake it/);
+  // Codex refused pair_listen, so nothing listens: the response waits unseen, and the sender hears why.
+  const response = run(["send", "response", "--as", "claude", "-"], "fixed");
+  assert.equal(response.code, 0, response.out);
+  assert.match(response.out, new RegExp(`^pair: warning: codex registered session ${codexThread} for notifications, but no listener is on record for it, so pair likely can't wake it: pair_listen hasn't run since it registered \\(under approval_policy "never", Codex refuses it unless the tool is already approved\\), or pair let go of it after Codex closed that session\\. Then this message waits until codex checks pair: ask it to, and to call pair_listen again once that's fixed\\.$`, "m"));
+  assert.match(ok(["status"]), new RegExp(`^codex notifications: session ${codexThread}, registered \\S+, no listener is on record for it`, "m"));
+});
+
+test("a listener follows its session's new registration, so status and send still count it", async () => {
+  const { root, env, ok } = sandbox();
+  const thread = "01a13922-c08f-79e3-a41f-6780876fd9c5";
+  const register = () => assert.equal(spawnSync("node", [CLI, "register"], { cwd: root, env: { ...env, CODEX_THREAD_ID: thread } }).status, 0);
+  const { codex, calls } = fakeCodex(root);
+  register();
+  const channel = ok(["status"]).split("\n")[0].replace("channel: ", "");
+  const records = join(root, "state", "pair", basename(channel), "listeners");
+  const server = startMcp({ ...env, PAIR_CODEX: codex });
+  try {
+    assert.equal((await server.listen(thread)).isError, undefined);
+    const first = readdirSync(records);
+    register(); // the same running session again: a new registration, without a new pair_listen
+    await until(() => /listener recovery armed/.test(ok(["status"])), "the record moves to the new registration");
+    assert.equal(readdirSync(records).length, 1, "and the old one goes");
+    assert.notDeepEqual(readdirSync(records), first);
+    assert.doesNotMatch(ok(["send", "request", "--as", "claude", "-"], "req"), /can't wake it/);
+    await until(() => calls().length === 1, "the session is still woken");
+  } finally {
+    assert.equal(await server.stop(), 0);
+  }
 });

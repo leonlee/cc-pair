@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- In manual mode, `pair send` warns when the recipient registered a Codex session for
+  notifications but no listener is on record for it, so pair likely can't wake it and the message
+  may wait until it checks pair: `pair_listen` hasn't run since it registered (under
+  `approval_policy = "never"`, Codex refuses it unless the tool is already approved), or pair let go
+  of it after Codex closed the session. `pair status` says the same of that session in place of
+  "listener recovery not armed".
+- A Codex session that runs `pair register` again keeps its listener's recovery: the listener's
+  record moves to the new registration. Before, the record stayed with the old one, so pair status
+  said recovery wasn't armed, and a restarted `pair mcp` couldn't take the listener over.
 - `pair test <command>` runs a check, such as a build or tests, and records its exit status with a
   fingerprint of the files Git shows: HEAD, plus every changed or untracked file that isn't ignored.
   `pair send request` or `pair send response` with `--evidence` attaches, per command, the latest
