@@ -7,7 +7,7 @@ import { createServer } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { test } from "node:test";
-import { autoCall, autoSocketPath, checkSettings, FAILED_REVIEW_RULE, knownModels, ranSettings, retryAdvice, roundTokens, setReviewer, shellWord, withRecordedSession } from "../dist/auto.js";
+import { autoCall, autoSocketPath, checkSettings, FAILED_REVIEW_RULE, handoffOutcome, knownModels, ranSettings, retryAdvice, roundTokens, setReviewer, shellWord, withRecordedSession } from "../dist/auto.js";
 // The tests set every pair variable they need; one inherited from a pair session (PAIR_PARTNER, PAIR_AUTO_*) would leak in.
 for (const name of Object.keys(process.env)) {
   if (name.startsWith("PAIR_")) {
@@ -76,6 +76,21 @@ const reviewer = process.env.PAIR_AUTO_ROLE === 'reviewer';
 const cli = process.env.PAIR_AUTO_CLI || process.env.PAIR_AGENT;
 // The test creates the named file when the author may go on.
 const gate = async (name) => { while (!existsSync(join(root, name))) await new Promise((resolve) => setTimeout(resolve, 40)); };
+// A handoff turn pair start runs on the last author's conversation: Claude -p --no-session-persistence, or codex exec fork.
+if (process.argv.includes('--no-session-persistence') || process.argv.includes('fork')) {
+  const codex = process.argv.includes('fork');
+  appendFileSync(join(root, 'handoff.calls.jsonl'), JSON.stringify({args:process.argv.slice(2), cwd:process.cwd()}) + '\\n');
+  const out = (events) => new Promise((resolve) => process.stdout.write(events.map((event) => JSON.stringify(event) + '\\n').join(''), resolve));
+  if (process.env.TEST_HANDOFF === 'fail') {
+    await out([codex ? {type:'turn.failed', error:{message:"You've hit your usage limit."}} : {type:'result', is_error:true, result:'Credit balance is too low'}]);
+    process.exit(1);
+  }
+  const note = '## Goal\\nShip the parser\\n## Next\\nRun the parser tests';
+  await out(codex
+    ? [{type:'thread.started', thread_id:'22222222-2222-4222-8222-222222222222'}, {type:'item.completed', item:{type:'agent_message', text:note}}, {type:'turn.completed', usage:{input_tokens:12000, cached_input_tokens:9000, output_tokens:300}}]
+    : [{type:'system', subtype:'init', session_id:'22222222-2222-4222-8222-222222222222'}, {type:'result', subtype:'success', is_error:false, result:note, usage:{input_tokens:1000, cache_creation_input_tokens:2000, cache_read_input_tokens:9000, output_tokens:300}}]);
+  process.exit(0);
+}
 write(reviewer ? 'worker.pid' : 'author.pid', process.pid);
 if (reviewer) {
   let calls = [];
@@ -161,8 +176,21 @@ if (reviewer) {
   write('author.cwd', process.cwd());
   write('author.bin', process.env.PAIR_BIN);
   write('author.args.json', JSON.stringify(process.argv.slice(2))); // last: tests wait for it, then read the others
+  // Like the real CLIs, keep the author's conversation where pair looks for its transcript.
+  const argv = process.argv.slice(2);
+  const flag = (name) => { const at = argv.indexOf(name); return at >= 0 ? argv[at + 1] : undefined; };
+  const conversation = cli === 'claude' ? flag('--session-id') ?? flag('--resume') : argv[0] === 'resume' ? argv[1] : process.env.TEST_AUTHOR_SESSION;
+  if (process.env.TEST_TRANSCRIPTS && conversation) {
+    const dir = cli === 'codex' ? join(process.env.CODEX_HOME, 'sessions', '2026', '12', '17') : join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^A-Za-z0-9]/g, '-'));
+    mkdirSync(dir, {recursive:true});
+    appendFileSync(join(dir, cli === 'codex' ? 'rollout-2026-12-17T00-00-00-' + conversation + '.jsonl' : conversation + '.jsonl'), '{"type":"fixture"}\\n');
+  }
   if (process.env.TEST_SCENARIO === 'hold') setInterval(()=>{},1000);
-  else {
+  else if (process.env.TEST_SCENARIO === 'brief') {
+    // The launch's first command, then optionally an edit to the checkout, then exit.
+    try { write('brief.out', await call(['brief'])); } catch (error) { write('brief.out', 'FAILED: ' + (error.output || error.message)); }
+    if (process.env.TEST_EDIT) writeFileSync(join(process.cwd(), process.env.TEST_EDIT), String(Date.now()));
+  } else {
     const stateBase = join(process.env.XDG_STATE_HOME, 'pair');
     const lockState = (mode) => { if (process.env.TEST_SCENARIO === 'readonly-state') chmodSync(join(stateBase, readdirSync(stateBase)[0]), mode); };
     lockState(0o500);
@@ -2349,6 +2377,9 @@ try:
     start()
     expect(b'[y/N]')
     os.write(master, b'y\\n')
+    # The stopped session's author is now the last one here: a new conversation may continue its task.
+    expect(b'Continue this task from pair')
+    os.write(master, b'n\\n')
     expect(b'Start? [Y/n]')
     os.write(master, b'n\\n')
     expect(b'continues its conversation')
@@ -2438,4 +2469,164 @@ test("a message to the guardian failing while the session stops doesn't fail the
   } });
   assert.equal((await f.completed).code, 0, f.output());
   assert.match(f.read("third.out"), /verdict approve/);
+});
+
+// Author handoff (docs/specs/author-handoff.md): a later pair start continues another author's task.
+
+/**
+ * Points the CLIs' conversation stores into the fixture, where the fake author writes its transcripts. The fakes'
+ * own files there are ignored, so the checkout changes only where a test edits it.
+ */
+const transcripts = ({ root, env }) => {
+  env.CODEX_HOME = join(root, "codex-home");
+  env.CLAUDE_CONFIG_DIR = join(root, "claude-home");
+  env.TEST_TRANSCRIPTS = "1";
+  writeFileSync(join(root, ".git", "info", "exclude"), "/*\n!/edit.txt\n!/later-edit.txt\n");
+};
+
+/** Another pair start in the fixture's worktree, whose author runs pair brief and exits. */
+function startAgain(f, args, extraEnv = {}) {
+  return spawnSync(process.execPath, [CLI, "start", ...args, "--claude", extraEnv.CLAUDE_PATH ?? f.fake, "--codex", f.fake, "--grace", "0.15", "-y"], {
+    cwd: f.root, env: { ...f.env, TEST_SCENARIO: "brief", ...extraEnv }, encoding: "utf8", timeout: 20_000,
+  });
+}
+
+const authorRecord = (f) => JSON.parse(readFileSync(join(f.stateDir(), "author.json"), "utf8"));
+const handoffCalls = (f) => existsSync(f.file("handoff.calls.jsonl")) ? f.read("handoff.calls.jsonl").trim().split("\n").map((line) => JSON.parse(line)) : [];
+
+test("handoffOutcome reads the note, the usage and the errors from each CLI's JSON stream", () => {
+  const lines = (...events) => events.map((event) => JSON.stringify(event)).join("\n");
+  assert.deepEqual(handoffOutcome("claude", lines(
+    { type: "assistant", message: { id: "m1", usage: { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 1 } } },
+    { type: "result", is_error: false, result: "## Note", usage: { input_tokens: 10, cache_creation_input_tokens: 5, cache_read_input_tokens: 85, output_tokens: 7 } },
+  )), { note: "## Note", tokens: { input: 100, cachedInput: 85, output: 7 } });
+  // Cut off before its result: the model calls it reported, each once.
+  assert.deepEqual(handoffOutcome("claude", `not json\n${lines(
+    { type: "assistant", message: { id: "m1", usage: { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 1 } } },
+    { type: "assistant", message: { id: "m1", usage: { input_tokens: 5, cache_read_input_tokens: 10, output_tokens: 1 } } },
+  )}`), { tokens: { input: 15, cachedInput: 10, output: 1 } });
+  assert.deepEqual(handoffOutcome("codex", lines(
+    { type: "item.completed", item: { type: "agent_message", text: "draft" } },
+    { type: "item.completed", item: { type: "agent_message", text: "## Final" } },
+    { type: "turn.completed", usage: { input_tokens: 400, cached_input_tokens: 300, output_tokens: 20 } },
+  )), { note: "## Final", tokens: { input: 400, cachedInput: 300, output: 20 } });
+  assert.deepEqual(handoffOutcome("codex", lines({ type: "turn.failed", error: { message: "You've hit your usage limit." } })), { error: "You've hit your usage limit." });
+  assert.deepEqual(handoffOutcome("claude", lines({ type: "result", is_error: true, result: "Credit balance is too low" })), { error: "Credit balance is too low" });
+});
+
+test("pair brief is only for an auto author: not in a plain shell, and not for a managed reviewer", () => {
+  const root = mkdtempSync(join(tmpdir(), "pair-brief-"));
+  try {
+    const env = { ...process.env, CODEX_THREAD_ID: "", CLAUDECODE: "", PAIR_HOME: join(root, "home"), XDG_STATE_HOME: join(root, "state") };
+    const brief = (extra) => spawnSync(process.execPath, [CLI, "brief"], { cwd: root, env: { ...env, ...extra }, encoding: "utf8" });
+    assert.match(brief({}).stderr, /pair brief is for the author pair start launches/);
+    assert.match(brief({ PAIR_AUTO_ROLE: "reviewer" }).stderr, /a managed reviewer may only run pair wait, send, status, history/);
+    assert.match(spawnSync(process.execPath, [CLI, "status", "--handoff", "turn"], { cwd: root, env, encoding: "utf8" }).stderr, /--handoff is only supported by pair start/);
+    assert.match(spawnSync(process.execPath, [CLI, "start", "claude", "--handoff", "all"], { cwd: root, env, encoding: "utf8" }).stderr, /--handoff must be turn or records \(got "all"\)/);
+    const socketDir = mkdtempSync("/tmp/pair-at-");
+    try {
+      assert.match(spawnSync(process.execPath, [CLI, "start", "claude", "-y", "--handoff", "records", "--claude", process.execPath, "--codex", process.execPath], { cwd: root, env: { ...env, PAIR_AUTO_SOCKET_DIR: socketDir }, encoding: "utf8" }).stderr, /nothing to continue: no earlier author is recorded for /);
+    } finally { rmSync(socketDir, { recursive: true, force: true }); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("Codex to Claude: the handoff turn on Codex's conversation, shown with its usage, reused after a failed launch, and given to the new author by pair brief", { timeout: 60_000 }, async (t) => {
+  const codexId = "0199aaaa-1111-7222-8333-444455556666";
+  // A first author that only talked with the user: no send, no checkout change, but a transcript.
+  const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: codexId }, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  assert.match(f.read("brief.out"), /You are the interactive author in pair auto mode[^]*\n\nWait for the user's task\.\n$/, "a Codex author's instructions come from pair brief");
+  assert.match(f.output(), /pair: the codex author exited\n {2}last author session: 0199aaaa-1111-7222-8333-444455556666 \(reported by the author, /, "pair brief reported the new Codex conversation, and every exit prints it");
+  assert.equal(authorRecord(f).worked, undefined, "it did no work pair could see");
+
+  // A Claude start that fails to launch its author: the turn runs first, and is saved.
+  const broken = join(f.root, "broken-claude");
+  writeFileSync(broken, "#!/nonexistent/interpreter\n");
+  chmodSync(broken, 0o700);
+  const failed = startAgain(f, ["claude", "--handoff", "turn"], { CLAUDE_PATH: broken });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.match(failed.stderr, new RegExp(`pair: {3}last author codex \\(session ${codexId}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
+  assert.match(failed.stderr, new RegExp(`pair: asking codex \\(session ${codexId}\\) for a handoff: one headless turn on its conversation, which reads its whole context; Ctrl-C skips it\\npair: handoff from codex:\\n\\n## Goal\\nShip the parser\\n## Next\\nRun the parser tests\\n\\npair: handoff turn used tokens 12K in \\(75% cached\\), 300 out\\n`));
+  assert.match(failed.stderr, /pair: the claude author couldn't start/);
+  const [call] = handoffCalls(f);
+  assert.deepEqual(call.args.slice(0, 9), ["--sandbox", "read-only", "exec", "--skip-git-repo-check", "fork", codexId, "--ephemeral", "--json", call.args[8]], "a read-only fork that isn't saved");
+  assert.match(call.args[8], /^pair is handing the task you were working on in this worktree to a new author, claude \(Claude Code\)[^]*HEAD: [0-9a-f]+ base\ngit status --short:\n/);
+  assert.equal(realpathSync(call.cwd), realpathSync(f.root));
+
+  // The next start has the same source: the saved note is used, with no new turn.
+  const started = startAgain(f, ["claude", "--handoff", "turn"]);
+  assert.equal(started.status, 0, started.stderr);
+  assert.match(started.stderr, /pair: using the handoff codex wrote at [^;]+; no new turn\n/);
+  assert.equal(handoffCalls(f).length, 1);
+  const brief = f.read("brief.out");
+  assert.match(brief, new RegExp(`^Continue the task that codex \\(session ${codexId}\\) was working on in this worktree\\. It wrote this handoff at \\S+ \\(checkout unchanged since then\\); it is that conversation's own account:\\n\\n## Goal\\nShip the parser`));
+  assert.match(brief, new RegExp(`Its transcript is at \\S+rollout-2026-12-17T00-00-00-${codexId}\\.jsonl \\(checkout unchanged since it ended\\): read the end of it`));
+  assert.match(brief, /No review thread is open[^]*then tell the user the goal, the current state and the next action, and continue/i);
+  const args = JSON.parse(f.read("author.args.json"));
+  assert.match(args.at(-1), /^Act as the pair author described in your system instructions\. Before anything else, run "\$PAIR_BIN" brief and follow what it prints for this launch\./);
+  const record = authorRecord(f);
+  assert.equal(record.recent.session, codexId, "the Codex run, the latest earlier one with a transcript");
+  assert.equal(record.name, "claude");
+  assert.equal(record.startFingerprint.kind, "ok");
+  assert.deepEqual(record.endFingerprint, record.startFingerprint);
+});
+
+test("a handoff turn that fails is reported with its usage, not retried, and the new author continues from the records", { timeout: 40_000 }, async (t) => {
+  const codexId = "0199aaaa-1111-7222-8333-444455556667";
+  const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: codexId }, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  const started = startAgain(f, ["claude", "--handoff", "turn"], { TEST_HANDOFF: "fail" });
+  assert.equal(started.status, 0, started.stderr);
+  assert.match(started.stderr, /pair: handoff turn usage unknown \(the CLI reported none\)\npair: no handoff \(You've hit your usage limit\.\); continuing from pair's records\n/);
+  assert.equal(handoffCalls(f).length, 1, "no retry");
+  const brief = f.read("brief.out");
+  assert.doesNotMatch(brief, /handoff at|Ship the parser/);
+  assert.match(brief, new RegExp(`^Continue the task that codex \\(session ${codexId}\\)[^]*Its transcript is at \\S+${codexId}\\.jsonl`));
+});
+
+test("worked follows the author that sent or changed the checkout; a run that did neither doesn't replace it, and the summary compares the checkout with the end", { timeout: 60_000 }, async (t) => {
+  // A Claude author that sends requests: it worked.
+  const f = fixture(t, { git: true, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  assert.match(f.output(), /pair: the claude author exited\n {2}last author session: /);
+  const first = authorRecord(f);
+  assert.equal(first.worked.run, first.run);
+  assert.ok(first.worked.endFingerprint, "the exit's checkout is recorded with worked too");
+  // Codex runs only pair brief: worked stays the Claude run.
+  const idle = startAgain(f, ["codex"], { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-444455556668" });
+  assert.equal(idle.status, 0, idle.stderr);
+  assert.match(idle.stderr, new RegExp(`pair: {3}last author claude \\(session ${first.session}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
+  assert.match(idle.stderr, /pair: not continuing the last author's task; pass --handoff turn or --handoff records to continue it\n/);
+  assert.match(f.read("brief.out"), /\n\nWait for the user's task\.\n$/, "not continuing: the author waits");
+  const second = authorRecord(f);
+  assert.equal(second.backend, "codex");
+  assert.equal(second.worked.run, first.run, "a run that did nothing doesn't replace the one that worked");
+  // An edit after it ended shows, and a later Claude start names the Codex run as a later run.
+  writeFileSync(join(f.root, "later-edit.txt"), "x");
+  const next = startAgain(f, ["claude", "--handoff", "records"]);
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stderr, new RegExp(`pair: {3}last author claude \\(session ${first.session}[^)]*\\) · checkout changed since it ended\\npair: {3}later run: codex \\(session 0199aaaa-1111-7222-8333-444455556668, launched [^)]+\\), not known to have worked\\n`));
+  assert.match(f.read("brief.out"), /A later run, codex \(session 0199aaaa-1111-7222-8333-444455556668\), may have done more: its transcript is at /);
+  assert.equal(handoffCalls(f).length, 0, "records only: no turn");
+  // That Claude run edits the checkout and exits without a send: it worked.
+  const edits = startAgain(f, ["claude"], { TEST_EDIT: "edit.txt" });
+  assert.equal(edits.status, 0, edits.stderr);
+  const last = authorRecord(f);
+  assert.equal(last.worked.run, last.run, "a changed checkout from launch to exit is work");
+  assert.notDeepEqual(last.endFingerprint, last.startFingerprint);
+});
+
+test("an open thread in the new author's own lane is named for it to continue; another lane's is a reference", { timeout: 40_000 }, async (t) => {
+  const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-444455556669" }, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  // A request awaiting review in claude's own lane, and one in codex's.
+  for (const [as, to] of [["claude", "codex"], ["codex", "claude"]]) {
+    const sent = spawnSync(process.execPath, [CLI, "send", "request", "--as", as, "--to", to, "-"], { cwd: f.root, env: f.env, input: "## Summary\nx", encoding: "utf8" });
+    assert.equal(sent.status, 0, sent.stderr);
+  }
+  const started = startAgain(f, ["claude", "--handoff", "records"]);
+  assert.equal(started.status, 0, started.stderr);
+  assert.match(started.stderr, /pair: {3}open thread: claude-to-codex \S+ \(awaiting codex's review\)\npair: {3}open thread: codex-to-claude \S+ \(awaiting claude's review\)\n/);
+  const brief = f.read("brief.out");
+  assert.match(brief, /Open threads: claude-to-codex \S+: yours, and a new request waits until it closes; it still awaits a review: retry it with "\$PAIR_BIN" wait --as claude; codex-to-claude \S+ \(awaiting claude's review\): for reference; cite it in your own review request\./);
 });

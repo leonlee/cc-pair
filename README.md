@@ -186,6 +186,7 @@ Advanced options:
 | Option | Default | Meaning |
 |---|---|---|
 | `-y`, `--yes` | wait for Enter | Start without waiting for Enter |
+| `--handoff turn\|records` | ask in a terminal; else don't continue | Continue the last author's task: `turn` first asks its conversation for a handoff note, `records` doesn't ([Changing the author](#36-changing-the-author)) |
 | `--reviewer-args="ARGS"` | none | More reviewer options, space-separated ([Forwarded arguments](#32-forwarded-arguments)) |
 | `--serve-worktrees` | off | Also review subagents' own worktrees of this repository ([Parallel work](#63-parallel-work)) |
 | `--reviewers N` | 1 (max 8) | Review rounds at once, across all served worktrees; needs `--serve-worktrees` |
@@ -248,8 +249,8 @@ newest conversation in the worktree the session runs in, not where you typed the
 Pair records the author's conversation ID for the worktree. It knows the ID at launch for a new
 Claude conversation (pair picks it) and for a resume by ID. Otherwise, for a new Codex conversation,
 `--continue`, `--fork-session`, or a resume by name or search term, the CLI picks the conversation
-and pair learns its ID from the author's first review request. Until then, `pair status` shows it
-as unknown.
+and pair learns its ID from `pair brief`, which each launch message tells the author to run first,
+or else from its first review request. Until then, `pair status` shows it as unknown.
 
 `pair status` and `pair stop` show the last recorded ID and a command that starts the session again
 in its worktree and resumes it, for example
@@ -340,6 +341,59 @@ worktree's round included; `pair status` shows how many are used. Past the limit
 nothing: the request stays on disk, and the error tells the author to ask you. Raise the limit
 (or remove it with 0), then the author retries with `pair wait`. A restart counts from zero again,
 and the restart command `pair stop` prints keeps the limit.
+
+### 3.6. Changing the author
+
+To move a task from a Codex author to a Claude author, or back, stop the session (`pair stop`, or
+exit the author) and start one with the other CLI in the same worktree:
+
+```sh
+pair stop
+pair start claude      # the task was Codex's
+```
+
+`pair start` shows the last author that worked here, whether the checkout changed since it ended,
+and the open review threads, then asks before `Start? [Y/n]`:
+
+```
+pair:   last author codex (session 0199…, launched 2026-12-17 10:02) · checkout unchanged since it ended
+pair:   open thread: codex-to-claude 2026-12-17T01-12-00-000Z-ab12cd (codex to respond to a review)
+Continue this task? [Y/n/r]
+  Y: first ask codex for a handoff (one headless turn on its conversation, shown here), then continue
+  r: continue from pair's records only, without that turn
+  n: start without continuing
+```
+
+- **Y** runs one headless turn on the last author's conversation, asking it for a handoff note: the
+  goal, decisions, what is done and what isn't, checks, open threads, operations in flight, and the
+  next action. Claude runs it with no tools and saves nothing (`--no-session-persistence`); Codex
+  runs it as a read-only fork that isn't saved (`exec fork --ephemeral`). The conversation it asks is
+  left as it was. The turn reads that conversation's whole context, so it costs tokens: pair says
+  so before it runs, shows the note, and prints the tokens it used, also when it fails. Ctrl-C skips
+  it. A failed turn (a used-up account, not signed in, a timeout) isn't retried: pair prints the
+  error and continues from its records. The note is saved, so a start whose author fails to launch
+  doesn't pay again: the next start from the same author reuses it.
+- **r** continues from pair's records only: the last author's transcript, the checkout and the
+  threads, which the new author reads itself.
+- **n**, or `-y` without `--handoff`, starts without continuing. Without a terminal,
+  `--handoff turn` or `--handoff records` answers the question.
+
+The new author's first command, `pair brief`, gives it the note (if any), the transcript's path,
+the open threads and what to do with each, and tells it to check them against the checkout, tell
+you the goal, the current state and the next action, and continue. An open thread in its own lane
+(`<author>-to-<reviewer>`) blocks a new request, so it continues that thread: `pair send response`,
+or `pair wait` to retry a review. The next round starts a reviewer conversation of the new
+reviewer's CLI, which reads the thread so far. Other lanes' threads are references.
+
+The last author that worked is the latest one that sent a review request or response, or whose
+checkout changed from its launch to its exit. A launch that failed or only ran `pair brief` doesn't
+replace it. When nothing has worked yet, the last author with a transcript is used, such as one
+that only discussed the task with you. A later conversation with a transcript that pair didn't see
+work (it only talked, or was killed) is named too. Returning to a conversation by resuming it (`pair start codex -- resume <id>`)
+continues from whatever worked since; resuming the last author's own conversation asks nothing.
+
+The turn runs like any session of that CLI: hooks, MCP servers and other integrations that you or
+your organization configured for it still apply. pair turns off only the tools and saving.
 
 ## 4. Participants
 
@@ -683,6 +737,7 @@ Agents run `send` and `wait`; users mostly run `start`, `stop`, `status`, `revie
 ```
 pair start [AUTHOR_CLI [REVIEWER_CLI]] [--as NAME] [--reviewer NAME] [options] [-- AUTHOR_ARGS...]
 pair stop
+pair brief                   # the auto author's first command: its instructions for this launch
 pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
 pair reviewer --timeout SECONDS
 pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <file|->

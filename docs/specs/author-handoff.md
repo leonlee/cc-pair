@@ -169,10 +169,13 @@ doesn't retry (a retry spends again, and an exhausted account fails again), and 
 
 ## 6. The launch message when continuing
 
-The author's launch message (the Claude user turn; for Codex, the output of `brief`) adds, filled in:
+Both CLIs' launch messages tell the author to run `pair brief` first. Its output (for Codex after the
+pair author instructions) adds, filled in, with the note itself inline: a launch message never carries
+it, so the author's command line never names pair commands that a note may quote.
 
-> Continue the task that claude (session …) was working on in this worktree. [Read its handoff at
-> <path>, written at <time>; the checkout is <unchanged/changed> since.] [Its transcript is at <path>:
+> Continue the task that claude (session …) was working on in this worktree. [It wrote this handoff at
+> <time> (checkout <unchanged/changed> since then); it is that conversation's own account: <the
+> note>] [Its transcript is at <path> (checkout <unchanged/changed> since it ended):
 > read the end of it for the task, the progress and the next step.] [Transcript not found / conversation
 > ID unknown: rely on the checkout and the threads.] [A later run, <cli> (session …), may have done
 > more: transcript <path>.] Open threads: <lane> <thread ID> (<next action>), …; read each with

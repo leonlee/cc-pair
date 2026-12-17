@@ -8,7 +8,7 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeSession, duration, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped } from "./auto.js";
+import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkoutSince, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeOpenThread, describeSession, duration, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, handoffSource, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, savedHandoff, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped, type OpenThread } from "./auto.js";
 import { codexControlSocket, loadedThreads } from "./daemon.js";
 import { guideStart, guidedArgv, linePrompter, type StartFacts } from "./guide.js";
 
@@ -382,24 +382,39 @@ function needsInit(root: string): boolean {
     || instructionState(root, join(root, "AGENTS.md"), codexSection(), true) === "missing";
 }
 
-/** Enter or y accepts; anything else, Ctrl-C or end of input cancels. Releases stdin before the author takes the terminal. */
-async function confirm(question: string, emptyMeans = true): Promise<boolean> {
+/** The trimmed answer, or undefined on Ctrl-C or end of input. Releases stdin before the author takes the terminal. */
+async function ask(question: string): Promise<string | undefined> {
   const prompt = createInterface({ input: process.stdin, output: process.stdout, terminal: true });
   try {
-    return await new Promise<boolean>((resolve) => {
+    return await new Promise<string | undefined>((resolve) => {
       const cancel = () => {
         process.stdout.write("\n");
-        resolve(false);
+        resolve(undefined);
       };
       prompt.once("SIGINT", cancel);
       prompt.once("close", cancel);
-      prompt.question(question, (answer) => resolve(answer.trim() === "" ? emptyMeans : /^(y|yes)$/i.test(answer.trim())));
+      prompt.question(question, (answer) => resolve(answer.trim()));
     });
   } finally {
     prompt.removeAllListeners();
     prompt.close();
     process.stdin.pause();
   }
+}
+
+/** Enter or y accepts; anything else, Ctrl-C or end of input cancels. */
+async function confirm(question: string, emptyMeans = true): Promise<boolean> {
+  const answer = await ask(question);
+  return answer === undefined ? false : answer === "" ? emptyMeans : /^(y|yes)$/i.test(answer);
+}
+
+/** Every thread in the channel awaiting a review or a response, whichever lane it's in. */
+function openThreads(channel: string): OpenThread[] {
+  return lanesOf(channel).flatMap((thread) => {
+    const state = stateOf(listMessages(thread));
+    if (state.kind !== "awaiting-review" && state.kind !== "awaiting-response") { return []; }
+    return [{ author: thread.author, reviewer: thread.reviewer, thread: basename(dirname(state.last.file)), awaiting: state.kind === "awaiting-review" ? "review" as const : "response" as const }];
+  });
 }
 
 function channelDir(root: string): string {
@@ -3203,6 +3218,7 @@ const USAGE = `usage:
   pair start [AUTHOR_CLI [REVIEWER_CLI]] [--as NAME] [--reviewer NAME] [--worktree NAME] [--resume]
              [--reviewer-model MODEL] [--reviewer-effort LEVEL] [advanced options] [-- AUTHOR_ARGS...]
   pair stop                                           (stop this worktree's auto session and its managed agents)
+  pair brief                                          (the auto author's first command: its instructions for this launch)
   pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
                                                       (change a running auto session's reviewer, without a restart)
   pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict approve|changes|continue|complete] <file|->
@@ -3279,6 +3295,9 @@ options:
 advanced options:
   -y, --yes                    start without waiting for Enter
   --reviewer-args="ARGS"       more reviewer options from an allowlist, split on spaces (use =)
+  --handoff turn|records       continue the last author's task without the question: turn asks that
+                               conversation for a handoff first (one headless turn, shown, with its
+                               tokens); records gives the new author pair's records only
   --serve-worktrees            also review subagents in other worktrees of this repository
   --reviewers N                review rounds at once with --serve-worktrees (default 1, max 8)
   --claude PATH, --codex PATH  absolute path of each CLI (default: the first on PATH)
@@ -3289,8 +3308,20 @@ advanced options:
                                changes it later
   --grace SECONDS              wait between terminating and killing a process (default 2, max 30)
 
+When another author worked here last (Codex before a Claude start, or the other way round), pair
+start shows it, its open threads and whether the checkout changed since, and asks whether to continue
+its task: Y first asks that conversation for a handoff note, in one headless turn with no tools and
+nothing saved, shown here with the tokens it used; r continues from pair's records (the transcript,
+the checkout and the threads); n starts without continuing. A failed turn falls back to the records.
+
 README, Auto mode, has the details. From another terminal in the session's worktree, pair status and
 pair ps -v show it, and pair stop stops it.`,
+  brief: `usage: pair brief
+
+Run by the author of an auto session as its first command in each launch, as its launch message
+says. It reports the author's conversation to pair, so pair stop and a later author can find it, and
+prints this launch's instructions: for Codex the pair author rules, and for both any earlier
+author's task to continue. A managed reviewer and other sessions can't run it.`,
   reviewer: `usage: pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
        pair reviewer [--timeout SECONDS] [--max-reviews N]
 
@@ -3449,7 +3480,7 @@ options:
   -v, --verbose                show full command lines`,
 };
 
-const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" } } as const;
+const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" }, handoff: { type: "string" } } as const;
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
@@ -3499,6 +3530,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (values.reviewer !== undefined && command !== "start") {
     throw new PairError("--reviewer is only supported by pair start");
+  }
+  if (values.handoff !== undefined && (command !== "start" || !["turn", "records"].includes(values.handoff))) {
+    throw new PairError(command === "start" ? `--handoff must be turn or records (got "${values.handoff}")` : "--handoff is only supported by pair start");
   }
   const root = worktreeRoot();
   const channel = channelDir(root);
@@ -3686,6 +3720,24 @@ async function main(argv: string[]): Promise<number> {
           if (replaced) {
             ({ authorArgs, recorded, session } = conversation());
           }
+          // An earlier author's task this one can continue (docs/specs/author-handoff.md §3-§4).
+          const found = target === undefined ? undefined : handoffSource(stateDir(channelDir(target)), target, session);
+          if (values.handoff !== undefined && !found) {
+            throw new PairError(`nothing to continue: no earlier author is recorded for ${plan?.path ?? root}, other than the conversation this start resumes`);
+          }
+          const handoffLines = found ? (() => {
+            const when = (iso: string | undefined) => {
+              const at = new Date(iso ?? "");
+              return Number.isNaN(at.getTime()) ? "" : `, launched ${at.toLocaleDateString("en-CA")} ${at.toTimeString().slice(0, 5)}`;
+            };
+            const { source, later } = found;
+            const conversationOf = source.session ? `session ${source.session}${when(source.launchedAt)}` : `conversation unknown: ${source.note ?? "never reported"}`;
+            return [
+              `pair:   last author ${who(source.name, source.cli)} (${conversationOf}) · ${checkoutSince(source.end, fingerprint(target!), "it ended")}${source.session && !source.transcript ? " · transcript not found" : ""}`,
+              ...(later ? [`pair:   later run: ${who(later.name, later.cli)} (session ${later.session}${when(later.launchedAt)}), not known to have worked`] : []),
+              ...openThreads(channelDir(target!)).map((open) => `pair:   open thread: ${describeOpenThread(open)}`),
+            ];
+          })() : [];
           console.error([
             `pair: start auto mode in ${plan?.path ?? root}${plan ? ` (${plan.add ? `new worktree, branch ${plan.name}` : `existing worktree, ${describeHead(plan.head ?? "")}`})` : ""}${plan?.add ? "; pair init runs there if its branch lacks the instructions" : needsInit(plan?.path ?? root) ? "; pair init runs there first" : ""}`,
             `pair:   author ${who(authorName, me)} · session ${session.kind === "resume" && recorded ? recorded : describeSession(session)}`,
@@ -3693,11 +3745,38 @@ async function main(argv: string[]): Promise<number> {
             // Every setting pair reviewer can save is shown: confirming this start confirms them.
             `pair:   review time limit ${timeout}s per round · reviewer launches ${maxLaunches ? `at most ${maxLaunches}` : "no limit"}`,
             ...(serveWorktrees ? [`pair:   serves subagent worktrees · ${reviewers} reviewer${reviewers === 1 ? "" : "s"} at a time`] : []),
+            ...handoffLines,
             ...(await updateNotice()).map((line) => `pair: ${line}`),
           ].join("\n"));
+          const cancelled = replaced ? "pair start cancelled; the session that ran here is stopped, and pair start --resume continues its conversation" : "pair start cancelled; nothing was started";
+          const interactive = !values.yes && process.stdin.isTTY && process.stdout.isTTY;
+          let handoff = values.handoff as "turn" | "records" | undefined;
+          if (found && handoff === undefined && interactive) {
+            const name = who(found.source.name, found.source.cli);
+            const saved = savedHandoff(stateDir(channelDir(target!)), found.source);
+            const question = found.source.transcript
+              ? ["Continue this task? [Y/n/r]",
+                `  Y: ${saved ? `use the handoff ${name} wrote at ${saved.at}, without a new turn` : `first ask ${name} for a handoff (one headless turn on its conversation, shown here), then continue`}`,
+                "  r: continue from pair's records only, without that turn", "  n: start without continuing", ""].join("\n")
+              : "Continue this task from pair's records? [Y/n] ";
+            for (;;) {
+              const answer = await ask(question);
+              if (answer === undefined) { throw new PairError(cancelled); }
+              if (/^(|y|yes)$/i.test(answer)) {
+                handoff = found.source.transcript ? "turn" : "records";
+              } else if (/^r$/i.test(answer) && found.source.transcript) {
+                handoff = "records";
+              } else if (!/^(n|no)$/i.test(answer)) {
+                continue; // anything else asks again
+              }
+              break;
+            }
+          } else if (found && handoff === undefined) {
+            console.error("pair: not continuing the last author's task; pass --handoff turn or --handoff records to continue it");
+          }
           // Before anything is created: a worktree, instruction files, the author record, the socket, any agent.
-          if (!values.yes && process.stdin.isTTY && process.stdout.isTTY && !(await confirm("Start? [Y/n] "))) {
-            throw new PairError(replaced ? "pair start cancelled; the session that ran here is stopped, and pair start --resume continues its conversation" : "pair start cancelled; nothing was started");
+          if (interactive && !(await confirm("Start? [Y/n] "))) {
+            throw new PairError(cancelled);
           }
           const startRoot = plan ? openWorktree(root, plan) : root;
           // The agents follow these instructions (finding, severity and verdict rules), so auto mode can't do without them.
@@ -3751,8 +3830,26 @@ async function main(argv: string[]): Promise<number> {
             channelOf: (childRoot) => join(dirname(startChannel), basename(channelDir(childRoot))),
             stateDirOf: stateDir,
             registered: (childChannel) => registrationRefusal(childChannel, "there"),
+            fingerprint,
+            openThreads: () => openThreads(startChannel),
+            ...(found && handoff ? { handoff: { mode: handoff, key: found.source.key } } : {}),
           });
         } catch (error) { throw new PairError(errorMessage(error)); }
+      }
+      case "brief": {
+        // The author's first action in each launch: this launch's instructions, and its conversation reported to the owner.
+        if (rest.length) { throw new PairError("pair brief takes no arguments"); }
+        if (process.env.PAIR_AUTO_ROLE !== "author" || !process.env.PAIR_AUTO_RUN || servedChild) {
+          throw new PairError("pair brief is for the author pair start launches, in its worktree; its launch message says when to run it");
+        }
+        const cli = process.env.PAIR_AUTO_CLI || process.env.PAIR_AGENT;
+        const author = cli === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : process.env.CODEX_THREAD_ID;
+        try {
+          const reply = await autoCall(owner, { action: "brief", run: process.env.PAIR_AUTO_RUN, root, author });
+          if (typeof reply.text !== "string") { throw new Error(reply.error ?? "the auto owner sent no instructions"); }
+          console.log(reply.text);
+        } catch (error) { throw new PairError(`pair brief failed: ${errorMessage(error)}`); }
+        return 0;
       }
       case "stop":
         try { console.log(await stopAuto(stateDir(channel), root)); }
