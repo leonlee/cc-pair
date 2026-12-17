@@ -2700,28 +2700,57 @@ test("a helper that left the handoff turn's process group can't hold the start o
   assert.match(f.read("brief.out"), /It wrote this handoff at/);
 });
 
-test("resuming a conversation that already continued the last author's task asks nothing; a new one is still asked", { timeout: 60_000 }, async (t) => {
+test("resuming a conversation that already got the last author's task asks nothing, after idle launches too; a failed launch delivers nothing", { timeout: 90_000 }, async (t) => {
   // A Claude author that sends requests: the source for later switches.
   const f = fixture(t, { git: true, setup: transcripts });
   assert.equal((await f.completed).code, 0, f.output());
   const source = authorRecord(f);
-  const codexId = "0199aaaa-1111-7222-8333-44445555666d";
-  // A new Codex conversation continues it, and only runs pair brief: Claude stays the source.
-  const switched = startAgain(f, ["codex", "--handoff", "records"], { TEST_AUTHOR_SESSION: codexId });
+  const key = `${source.run}/${source.session}`;
+  const start = (args, env = {}) => spawnSync(process.execPath, [CLI, "start", "codex", "--claude", f.fake, "--grace", "0.15", "-y", ...args], {
+    cwd: f.root, env: { ...f.env, TEST_SCENARIO: "brief", ...env }, encoding: "utf8", timeout: 20_000,
+  });
+  const offered = /pair: {3}last author that worked here: claude|not continuing/;
+  const [a, b, c] = ["0199aaaa-1111-7222-8333-44445555666d", "0199aaaa-1111-7222-8333-44445555666e", "0199aaaa-1111-7222-8333-44445555666f"];
+  // A new Codex conversation gets the task through pair brief, and only runs pair brief: Claude stays the source.
+  const switched = start(["--codex", f.fake, "--handoff", "records"], { TEST_AUTHOR_SESSION: a });
   assert.equal(switched.status, 0, switched.stderr);
   assert.match(f.read("brief.out"), /Continue the task that claude/);
-  assert.equal(authorRecord(f).continued, `${source.run}/${source.session}`);
-  // Resuming that Codex conversation: it already has the task.
-  const resumed = startAgain(f, ["codex", "--resume"], { TEST_AUTHOR_SESSION: codexId });
+  assert.deepEqual(authorRecord(f).delivered, { key, sessions: [a] });
+  // Two idle new conversations, which are asked and decline.
+  for (const id of [b, c]) {
+    const idle = start(["--codex", f.fake], { TEST_AUTHOR_SESSION: id });
+    assert.equal(idle.status, 0, idle.stderr);
+    assert.match(idle.stderr, offered, "a new conversation is asked");
+  }
+  assert.deepEqual(authorRecord(f).delivered, { key, sessions: [a] }, "kept from run to run");
+  // Resuming the first: it already has the task.
+  const resumed = start(["--codex", f.fake, "--", "resume", a], { TEST_AUTHOR_SESSION: a });
   assert.equal(resumed.status, 0, resumed.stderr);
-  assert.doesNotMatch(resumed.stderr, /pair: {3}last author|not continuing/, "no continuation offered");
+  assert.doesNotMatch(resumed.stderr, offered, "no continuation offered");
   assert.match(f.read("brief.out"), /\n\nWait for the user's task\.\n$/);
-  assert.equal(authorRecord(f).continued, `${source.run}/${source.session}`, "a later run of the same conversation keeps it");
-  const again = startAgain(f, ["codex", "--resume", "--handoff", "records"], { TEST_AUTHOR_SESSION: codexId });
-  assert.match(again.stderr, /nothing to continue/);
-  // A new Codex conversation knows nothing yet.
-  const fresh = startAgain(f, ["codex"], { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-44445555666e" });
-  assert.equal(fresh.status, 0, fresh.stderr);
-  assert.match(fresh.stderr, new RegExp(`pair: {3}last author that worked here: claude \\(session ${source.session}[^]*pair: not continuing the last author's task`));
-  assert.equal(authorRecord(f).continued, undefined);
+  assert.match(start(["--codex", f.fake, "--handoff", "records", "--", "resume", a], { TEST_AUTHOR_SESSION: a }).stderr, /nothing to continue/);
+  // Resuming an idle one with a CLI that can't start delivers nothing: the next try still continues.
+  const broken = join(f.root, "broken-codex");
+  writeFileSync(broken, "#!/nonexistent/interpreter\n");
+  chmodSync(broken, 0o700);
+  const failed = start(["--codex", broken, "--handoff", "records", "--", "resume", b], { TEST_AUTHOR_SESSION: b });
+  assert.equal(failed.status, 1, failed.stderr);
+  assert.deepEqual(authorRecord(f).delivered, { key, sessions: [a] });
+  const retried = start(["--codex", f.fake, "--handoff", "records", "--", "resume", b], { TEST_AUTHOR_SESSION: b });
+  assert.equal(retried.status, 0, retried.stderr);
+  assert.match(f.read("brief.out"), /Continue the task that claude/);
+  assert.deepEqual(authorRecord(f).delivered, { key, sessions: [a, b] });
+});
+
+test("a run before the source isn't named as a later run", { timeout: 40_000 }, async (t) => {
+  // Claude works, with a transcript; then Codex works without reporting a conversation, so it has none.
+  const f = fixture(t, { git: true, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  const edited = startAgain(f, ["codex"], { TEST_EDIT: "edit.txt" });
+  assert.equal(edited.status, 0, edited.stderr);
+  const next = startAgain(f, ["claude", "--handoff", "records"]);
+  assert.equal(next.status, 0, next.stderr);
+  assert.match(next.stderr, /pair: {3}last author that worked here: codex \(conversation unknown: [^)]+\)/);
+  assert.doesNotMatch(next.stderr, /later run/, "the earlier Claude run is not later");
+  assert.doesNotMatch(f.read("brief.out"), /A later run/);
 });

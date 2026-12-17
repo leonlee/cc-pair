@@ -89,14 +89,16 @@ yet (a first author that only talked with the user), the latest known run; witho
 record, for records only.
 
 When the latest known run's conversation differs from the source's and its transcript exists, it is
-named as well, as a **later run**: it may have done work pair couldn't see (a killed owner).
+named as well, as a **later run**, if it launched after the source: it may have done work pair
+couldn't see (a killed owner). With no run that worked, the summary says `last author here`.
 
 The continuation applies when the conversation about to start isn't the source's: a new conversation,
 or a resume of another ID. Codex A → Claude B → `pair start codex -- resume A`: the source is B. An
 unknown incoming ID (Claude `--continue`) counts as another conversation. Resuming the source itself
-needs nothing, and so does resuming a conversation that already continued from this source: its run
-records the source's key (`continued`), and later runs of the same conversation keep it. Without a
-source there is nothing to continue.
+needs nothing, and so does resuming a conversation that already got this source's task: when `pair
+brief` delivers a continuation, `author.json` records the source's key and that conversation's ID
+(`delivered`), carried from run to run until another source's task is delivered. A launch that fails
+before `brief` delivers nothing. Without a source there is nothing to continue.
 
 **Open threads**: every lane of the channel awaiting a review or a response, read at start.
 
@@ -105,8 +107,8 @@ source there is nothing to continue.
 When a continuation applies, the summary adds:
 
 ```
-pair:   last author claude (session 3f6c…, ended 10:42) · checkout changed since it ended
-pair:   later run: codex (session 01a2…, launched 11:05), not known to have worked
+pair:   last author that worked here: claude (session 3f6c…, launched 2026-12-17 10:02) · checkout changed since it ended
+pair:   later run: codex (session 01a2…, launched 2026-12-17 11:05), with no work pair saw
 pair:   open thread: claude-to-codex 2026-12-17T01-12-00-000Z-ab12cd (claude to respond to a review)
 ```
 

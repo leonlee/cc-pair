@@ -951,8 +951,19 @@ interface AuthorRecord {
   /** The latest run that worked (sent a review request or response, or changed the checkout), and the latest earlier run with a transcript. */
   worked?: AuthorRecord;
   recent?: AuthorRecord;
-  /** The key of the source whose task this conversation continued: resuming it with that source still the last asks nothing. */
-  continued?: string;
+  /** Top level only: the source whose task pair handed over, and the conversations pair brief gave it to. */
+  delivered?: Delivered;
+}
+
+/** Resuming one of these conversations asks nothing while the source with this key is the last author's. */
+interface Delivered { key: string; sessions: string[] }
+
+function isDelivered(value: unknown): value is Delivered {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const { key, sessions } = value as Record<string, unknown>;
+  return typeof key === "string" && Array.isArray(sessions) && sessions.every((each) => typeof each === "string" && UUID.test(each));
 }
 
 function writeAuthorRecord(stateDir: string, record: AuthorRecord): void {
@@ -971,7 +982,7 @@ function validRecord(value: unknown, root: string, nested = false): AuthorRecord
   if (typeof value !== "object" || value === null) {
     return undefined;
   }
-  const { backend, worktree, session, learned, note, at, restart, start, name, run, launchedAt, startFingerprint, endFingerprint, continued } = value as Record<string, unknown>;
+  const { backend, worktree, session, learned, note, at, restart, start, name, run, launchedAt, startFingerprint, endFingerprint } = value as Record<string, unknown>;
   const valid = (backend === "claude" || backend === "codex") && worktree === root && typeof at === "string"
     && (session === null || (typeof session === "string" && UUID.test(session)))
     && (learned === null || learned === "generated" || learned === "resume-arg" || learned === "author-env")
@@ -979,19 +990,20 @@ function validRecord(value: unknown, root: string, nested = false): AuthorRecord
     && (start === undefined || (Array.isArray(start) && start.every((arg) => typeof arg === "string")))
     && (name === undefined || typeof name === "string") && (run === undefined || typeof run === "string")
     && (launchedAt === undefined || typeof launchedAt === "string")
-    && (startFingerprint === undefined || isDigest(startFingerprint)) && (endFingerprint === undefined || isDigest(endFingerprint))
-    && (continued === undefined || typeof continued === "string");
+    && (startFingerprint === undefined || isDigest(startFingerprint)) && (endFingerprint === undefined || isDigest(endFingerprint));
   if (!valid) {
     return undefined;
   }
   const record = { ...value } as AuthorRecord;
   delete record.worked;
   delete record.recent;
+  delete record.delivered;
   if (!nested) {
-    const { worked, recent } = value as Record<string, unknown>;
+    const { worked, recent, delivered } = value as Record<string, unknown>;
     const copy = (each: unknown) => validRecord(each, root, true);
     if (copy(worked)) { record.worked = copy(worked); }
     if (copy(recent)) { record.recent = copy(recent); }
+    if (isDelivered(delivered)) { record.delivered = delivered; }
   }
   return record;
 }
@@ -1048,13 +1060,17 @@ function sourceOf(record: AuthorRecord | undefined, root: string, incoming: Auth
   const hasTranscript = (each: AuthorRecord) => Boolean(each.session && transcriptPath(each.backend, each.session, root));
   const worked = record.run === undefined ? record : record.worked; // a record from before 0.13 counts as its own
   const latest = hasTranscript(record) ? record : record.recent;
-  const source = handoffRun(worked ?? latest ?? record, root);
+  const sourceRecord = worked ?? latest ?? record;
+  const source = handoffRun(sourceRecord, root);
   const resumed = incoming.kind === "resume" ? incoming.id : undefined;
-  // Resuming the source, or a conversation that already continued from it, hands nothing over.
-  if (resumed !== undefined && (resumed === source.session || [record, record.recent].some((each) => each?.session === resumed && each.continued === source.key))) {
+  // Resuming the source, or a conversation that already got its task from pair brief, hands nothing over.
+  if (resumed !== undefined && (resumed === source.session || (record.delivered?.key === source.key && record.delivered.sessions.includes(resumed)))) {
     return undefined;
   }
-  const later = latest && latest.session !== source.session && latest.session !== resumed && hasTranscript(latest) ? handoffRun(latest, root) : undefined;
+  // Only a run launched after the source: the latest with a transcript can be older, when the latest run has none.
+  const launched = (each: AuthorRecord) => Date.parse(each.launchedAt ?? each.at);
+  const later = latest && latest.session !== source.session && latest.session !== resumed && hasTranscript(latest) && launched(latest) > launched(sourceRecord)
+    ? handoffRun(latest, root) : undefined;
   return { source, worked: worked !== undefined, ...(later ? { later } : {}) };
 }
 
@@ -1735,7 +1751,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   let worked = false; // a managed send from this run, or a checkout changed from launch to exit
   // From the record this run replaces: the run that last worked, and the latest one with a transcript (spec §2).
   let carried: Pick<AuthorRecord, "worked" | "recent"> = {};
-  let continued: string | undefined; // the source key whose task this conversation continued
+  let delivered: Delivered | undefined; // carried from run to run, so idle launches don't lose it
   const digest = (): Digest => {
     try { return options.fingerprint(options.root); }
     catch (error) { return { kind: "unavailable", reason: errorMessage(error) }; }
@@ -1760,13 +1776,12 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       note: session.kind === "unknown" ? session.why : null, at: new Date().toISOString(),
       restart: authorId ? `cd ${shellWord(options.root)} && pair start ${[...start, "--", ...selector(authorId)].map(shellWord).join(" ")}` : null,
       start, name: authorName, run, launchedAt,
-      ...(continued ? { continued } : {}),
       ...(startFingerprint ? { startFingerprint } : {}),
       ...(endFingerprint ? { endFingerprint } : {}),
     };
     const lastWorked = worked ? record : carried.worked;
     try {
-      writeAuthorRecord(options.stateDir, { ...record, ...(lastWorked ? { worked: lastWorked } : {}), ...(carried.recent ? { recent: carried.recent } : {}) });
+      writeAuthorRecord(options.stateDir, { ...record, ...(lastWorked ? { worked: lastWorked } : {}), ...(carried.recent ? { recent: carried.recent } : {}), ...(delivered ? { delivered } : {}) });
     } catch (error) { report(`couldn't save the author's session for pair stop to report: ${errorMessage(error)}`); }
   };
   const markWorked = (requestedRun: unknown) => {
@@ -1858,9 +1873,6 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     if (requestedRun !== run || typeof id !== "string" || !UUID.test(id) || id === authorId) {
       return;
     }
-    if (authorId !== undefined) {
-      continued = undefined; // a /clear or a fork: the new conversation doesn't hold the handoff
-    }
     authorId = id;
     learned = "author-env";
     state.authorSession = `${id} (reported by the author)`;
@@ -1885,14 +1897,12 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       throw new Error("the last author here changed while you confirmed; run pair start again");
     }
     if (previous) {
-      const bare = (record: AuthorRecord): AuthorRecord => { const copy = { ...record }; delete copy.worked; delete copy.recent; return copy; };
+      const bare = (record: AuthorRecord): AuthorRecord => { const copy = { ...record }; delete copy.worked; delete copy.recent; delete copy.delivered; return copy; };
       const lastWorked = previous.run === undefined ? bare(previous) : previous.worked; // a record from before 0.13 counts as its own
       const recent = previous.session && transcriptPath(previous.backend, previous.session, options.root) ? bare(previous) : previous.recent;
       carried = { ...(lastWorked ? { worked: lastWorked } : {}), ...(recent ? { recent } : {}) };
     }
-    // The task this conversation continues now, or that an earlier run of it continued.
-    const resumedId = session.kind === "resume" ? session.id : undefined;
-    continued = options.handoff?.key ?? (resumedId === undefined ? undefined : [previous, previous?.recent].find((each) => each?.session === resumedId)?.continued);
+    delivered = previous?.delivered;
     saveState(options.stateDir, state); // the guardian's cleanup needs it, so startup fails without it
     server.on("connection", (socket) => answer(socket, async (request) => {
       if (request.action === "status") return { state };
@@ -1914,7 +1924,17 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       }
       if (request.action === "brief") {
         if (request.run !== run) { throw new Error("this author belongs to a different auto run"); }
-        if (request.root === undefined || request.root === options.root) { learnAuthor(request.author, request.run); }
+        if (request.root === undefined || request.root === options.root) {
+          learnAuthor(request.author, request.run);
+          // The task reached this conversation (a failed launch delivers nothing): resuming it won't offer it again.
+          if (options.handoff && authorId) {
+            const sessions = delivered?.key === options.handoff.key ? delivered.sessions : [];
+            if (!sessions.includes(authorId)) {
+              delivered = { key: options.handoff.key, sessions: [...sessions, authorId] };
+              recordAuthor((problem) => log(`pair: ${problem}\n`));
+            }
+          }
+        }
         return { file: briefFile };
       }
       return { error: "unknown auto action" };
