@@ -1132,38 +1132,63 @@ export function handoffOutcome(cli: Agent, stdout: string): { note?: string; tok
   return { ...(note?.trim() ? { note } : {}), ...(tokens ? { tokens } : {}), ...(errors.length ? { error: errors.join("; ") } : {}) };
 }
 
-/** Runs one headless handoff turn in the foreground, stopped by `stop` or at the time limit; the CLI's output is collected, not shown. */
+/**
+ * Runs one headless handoff turn in the foreground, stopped by `stop` or at the time limit; the CLI's output is
+ * collected, not shown. Like a reviewer, it runs in its own process group, so a hook's helper that outlives the CLI
+ * is stopped with it, and its pipes are read for at most a second after the group is killed.
+ */
 function runHandoffTurn(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, graceMs: number, onStop: (stop: (reason: string) => void) => void): Promise<{ code: number | null; signal: string | null; reason?: string; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
-    const child = spawn(executable, args, { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(executable, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
     let reason: string | undefined;
+    let exit: { code: number | null; signal: string | null } = { code: null, signal: null };
     let hard: NodeJS.Timeout | undefined;
+    let drain: NodeJS.Timeout | undefined;
     let settled = false;
     child.stdout.on("data", (chunk: Buffer) => { if (stdout.length < 16 * 1024 * 1024) { stdout += chunk.toString("utf8"); } });
     child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-8192); });
-    const stop = (why: string) => {
-      reason ??= why;
-      child.kill("SIGTERM");
-      hard ??= setTimeout(() => child.kill("SIGKILL"), graceMs);
+    /** Signals the group; true while any of it is left. */
+    const group = (name: NodeJS.Signals | 0): boolean => {
+      if (!child.pid) { return false; }
+      try { process.kill(-child.pid, name); return true; }
+      catch (error) { return !hasCode(error, "ESRCH"); }
     };
-    onStop(stop);
-    const timer = setTimeout(() => stop(`timed out after ${timeoutMs / 1000}s`), timeoutMs);
-    const finish = (code: number | null, signal: string | null) => {
+    const finish = () => {
       if (settled) { return; }
       settled = true;
       clearTimeout(timer);
-      if (hard) { clearTimeout(hard); }
-      resolve({ code, signal, ...(reason ? { reason } : {}), stdout, stderr });
+      clearTimeout(hard);
+      clearTimeout(drain);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ ...exit, ...(reason ? { reason } : {}), stdout, stderr });
     };
-    child.once("error", (error) => { reason ??= error.message; finish(null, null); });
-    child.once("close", finish);
+    const stop = (why?: string) => {
+      if (why) { reason ??= why; }
+      if (hard) { return; }
+      group("SIGTERM");
+      hard = setTimeout(() => {
+        group("SIGKILL");
+        drain = setTimeout(finish, 1000); // a process that left the group may still hold the pipes
+      }, graceMs);
+    };
+    onStop(stop);
+    const timer = setTimeout(() => stop(`timed out after ${timeoutMs / 1000}s`), timeoutMs);
+    child.once("error", (error) => { reason ??= error.message; finish(); });
+    child.once("exit", (code, signal) => {
+      exit = { code, signal };
+      if (group(0)) { stop(); } // a finished CLI may leave a hook's helper behind
+    });
+    child.once("close", () => { if (!group(0)) { finish(); } });
   });
 }
 
 /** One headless handoff turn's limit: a note, not a task. */
 export const HANDOFF_TURN_MS = 300_000;
+/** A note's limit, JSON-encoded: pair brief's reply holds it and the author instructions within the socket's 64 KiB. */
+const HANDOFF_NOTE_SIZE = 32_000;
 
 /** pair start --resume: the author arguments that resume the conversation last recorded for root. */
 export function withRecordedSession(author: Agent, args: string[], stateDir: string, root: string): { args: string[]; id: string; at: string; start?: string[] } {
@@ -1680,8 +1705,9 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   const { session } = options;
   let authorId = session.kind === "unknown" ? undefined : session.id;
   let learned: AuthorRecord["learned"] = session.kind === "new" ? "generated" : session.kind === "resume" ? "resume-arg" : null;
-  const launchedAt = new Date().toISOString();
-  let startFingerprint: Digest | undefined; // taken once this run holds the worktree
+  let launchedAt = new Date().toISOString(); // set again as the author launches
+  let recording = false; // this run's record replaces the last one only once its author launches (spec §2)
+  let startFingerprint: Digest | undefined; // taken as the author launches, after any handoff turn
   let endFingerprint: Digest | undefined; // at the author's exit
   let worked = false; // a managed send from this run, or a checkout changed from launch to exit
   // From the record this run replaces: the run that last worked, and the latest one with a transcript (spec §2).
@@ -1691,6 +1717,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     catch (error) { return { kind: "unavailable", reason: errorMessage(error) }; }
   };
   const recordAuthor = (report: (problem: string) => void) => {
+    if (!recording) { return; } // a start stopped before its author launched keeps the last author's record
     const selector = (id: string) => options.author === "claude" ? [...session.rest, "--resume", id] : ["resume", id, ...session.rest];
     let restart = [...options.restartOptions]; // pair reviewer may have changed these since
     const timeout = restart.indexOf("--timeout");
@@ -1724,6 +1751,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   };
   let briefText = ""; // what pair brief prints, set before the author launches
   let stopTurn: ((reason: string) => void) | undefined; // a running handoff turn
+  let turnDone: Promise<unknown> | undefined; // settles once that turn's process group is gone
   // The handoff turn (spec §5): announced, skippable, shown, its tokens reported, and never retried.
   const askForHandoff = async (from: HandoffRun): Promise<SavedHandoff | undefined> => {
     const name = who(from.name, from.cli);
@@ -1763,9 +1791,12 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     for (const name of ["SIGTERM", "SIGHUP"] as const) { process.on(name, abort); }
     let ran: Awaited<ReturnType<typeof runHandoffTurn>>;
     try {
-      ran = await runHandoffTurn(cli, args, options.root, env, HANDOFF_TURN_MS, options.graceMs, (stop) => { stopTurn = stop; });
+      const turn = runHandoffTurn(cli, args, options.root, env, HANDOFF_TURN_MS, options.graceMs, (stop) => { stopTurn = stop; });
+      turnDone = turn;
+      ran = await turn;
     } finally {
       stopTurn = undefined;
+      turnDone = undefined;
       process.removeListener("SIGINT", skip);
       for (const name of ["SIGTERM", "SIGHUP"] as const) { process.removeListener(name, abort); }
     }
@@ -1773,7 +1804,11 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     // Every attempted turn reports its usage, finished or not.
     const usage = outcome.tokens ? `pair: handoff turn used ${describeTokens(outcome.tokens)}` : "pair: handoff turn usage unknown (the CLI reported none)";
     const stderr = ran.stderr.trim().split("\n").at(-1);
-    const failed = ran.reason ?? (ran.code !== 0 ? outcome.error ?? `${from.cli} exited ${ran.code ?? ran.signal}${stderr ? `: ${stderr}` : ""}` : outcome.note ? undefined : "the note was empty");
+    const size = outcome.note === undefined ? 0 : JSON.stringify(outcome.note).length;
+    const failed = ran.reason ?? (ran.code !== 0 ? outcome.error ?? `${from.cli} exited ${ran.code ?? ran.signal}${stderr ? `: ${stderr}` : ""}`
+      : !outcome.note ? "the note was empty"
+      // pair brief delivers it through the owner's socket, whose replies stop at 64 KiB, with the instructions.
+      : size > HANDOFF_NOTE_SIZE ? `the note was ${size} characters encoded, over the ${HANDOFF_NOTE_SIZE} pair can hand over` : undefined);
     if (failed) {
       console.error(usage);
       return records(excerpt(failed));
@@ -1825,15 +1860,15 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       const recent = previous.session && transcriptPath(previous.backend, previous.session, options.root) ? bare(previous) : previous.recent;
       carried = { ...(lastWorked ? { worked: lastWorked } : {}), ...(recent ? { recent } : {}) };
     }
-    startFingerprint = digest();
     saveState(options.stateDir, state); // the guardian's cleanup needs it, so startup fails without it
-    recordAuthor((problem) => console.error(`pair: warning: ${problem}`));
     server.on("connection", (socket) => answer(socket, async (request) => {
       if (request.action === "status") return { state };
       if (request.action === "stop") {
         if (request.run !== undefined && request.run !== run) throw new Error("another auto session runs here now; nothing was stopped");
         stopTurn?.("auto mode stopped");
-        await shutdown();
+        const stopped = shutdown(); // marks the start as stopping before the turn's end can launch the author
+        await turnDone;
+        await stopped;
         return { ok: true };
       }
       if (request.action === "reviewer") return { message: configure(request) };
@@ -1858,6 +1893,11 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       if (stopping) { return authorCode; }
       continuation = continueText(source, note, digest(), options.openThreads(), authorName, reviewerName);
     }
+    // From here the author is this worktree's: what a handoff turn's hooks changed isn't its work.
+    launchedAt = new Date().toISOString();
+    startFingerprint = digest();
+    recording = true;
+    recordAuthor((problem) => console.error(`pair: warning: ${problem}`));
     guardian = fork(options.entry, ["_auto-guardian"], { cwd: options.root, stdio: ["inherit", "inherit", "inherit", "ipc"] });
     state.guardianPid = guardian.pid;
     update();

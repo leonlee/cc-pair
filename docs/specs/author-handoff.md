@@ -163,7 +163,8 @@ the usage. A later start whose source has the same run and session reuses it wit
 gives its checkout status against that digest. A source that worked again (a new run) gets a new turn.
 
 **Failure**: Ctrl-C, a timeout (300 s), a non-zero exit (an option the installed CLI doesn't know fails
-here too, before any model call), or an empty note. pair prints the CLI's error and the usage line,
+here too, before any model call), an empty note, or one over 32,000 characters JSON-encoded (`pair
+brief` delivers it in one socket reply with the instructions). pair prints the CLI's error and the usage line,
 doesn't retry (a retry spends again, and an exhausted account fails again), and goes on as with `r`:
 `pair: no handoff (<reason>); continuing from pair's records`.
 

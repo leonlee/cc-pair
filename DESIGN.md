@@ -412,13 +412,19 @@ After the question, with the socket held, the owner reads the record again and s
 changed meanwhile, so a start that raced it can't hand over the wrong run.
 
 The handoff turn runs in the foreground, before the guardian is forked: Ctrl-C there skips the turn
-instead of stopping the session. It is one headless turn on the source conversation that changes
+instead of stopping the session. Like a reviewer, it gets its own process group, stopped as a whole
+(a hook's helper too) when the CLI exits, at the time limit, or on `pair stop`, which waits for it;
+its pipes are read for at most a second after the group is killed. The run's record, launch time
+and launch fingerprint are written only after the turn, as the author launches, so a start stopped
+during the turn leaves the last author's record, and a hook's edit during the turn isn't the new
+author's work. It is one headless turn on the source conversation that changes
 neither it nor the checkout: Claude with `-p --resume <id> --no-session-persistence --tools ""`,
 Codex with `--sandbox read-only exec fork <id> --ephemeral`, a fork because Codex doesn't apply
 `--ephemeral` to a resume. It runs with the user's configuration, hooks and integrations included:
 pair turns off only tools and saving. The prompt gives the checkout's HEAD, short status and open
 threads. Its JSON stream gives the note and the usage, printed for every attempt; there is no
-retry, and a failure falls back to the records. The note is saved as `handoff.json` with the
+retry, and a failure falls back to the records. A note over 32,000 characters JSON-encoded counts
+as a failure: `pair brief` delivers it with the instructions in one socket reply, limited to 64 KiB. The note is saved as `handoff.json` with the
 source's key (run and session) and reused while the key matches. `pair brief` gives the new author
 the note, the transcript paths, each open thread and what to do with it, and how the checkout
 compares with the note and the source's exit. A reviewer's round prompt stays on its command

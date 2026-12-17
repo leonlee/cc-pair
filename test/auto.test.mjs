@@ -85,7 +85,16 @@ if (process.argv.includes('--no-session-persistence') || process.argv.includes('
     await out([codex ? {type:'turn.failed', error:{message:"You've hit your usage limit."}} : {type:'result', is_error:true, result:'Credit balance is too low'}]);
     process.exit(1);
   }
-  const note = '## Goal\\nShip the parser\\n## Next\\nRun the parser tests';
+  if (process.env.TEST_HANDOFF === 'hang') {
+    // A hook's helper that holds the CLI's stdout, and a CLI that never answers.
+    const helper = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:['ignore', 'inherit', 'inherit']});
+    write('handoff-helper.pid', helper.pid);
+    setInterval(()=>{}, 1000);
+    await new Promise(() => {});
+  }
+  // A hook that changes the checkout during the turn, and a note too long to hand over.
+  if (process.env.TEST_HANDOFF === 'edit-long') writeFileSync(join(process.cwd(), 'edit.txt'), 'by a hook');
+  const note = process.env.TEST_HANDOFF === 'edit-long' ? '## Goal\\n' + 'x'.repeat(40000) : '## Goal\\nShip the parser\\n## Next\\nRun the parser tests';
   await out(codex
     ? [{type:'thread.started', thread_id:'22222222-2222-4222-8222-222222222222'}, {type:'item.completed', item:{type:'agent_message', text:note}}, {type:'turn.completed', usage:{input_tokens:12000, cached_input_tokens:9000, output_tokens:300}}]
     : [{type:'system', subtype:'init', session_id:'22222222-2222-4222-8222-222222222222'}, {type:'result', subtype:'success', is_error:false, result:note, usage:{input_tokens:1000, cache_creation_input_tokens:2000, cache_read_input_tokens:9000, output_tokens:300}}]);
@@ -2629,4 +2638,40 @@ test("an open thread in the new author's own lane is named for it to continue; a
   assert.match(started.stderr, /pair: {3}open thread: claude-to-codex \S+ \(awaiting codex's review\)\npair: {3}open thread: codex-to-claude \S+ \(awaiting claude's review\)\n/);
   const brief = f.read("brief.out");
   assert.match(brief, /Open threads: claude-to-codex \S+: yours, and a new request waits until it closes; it still awaits a review: retry it with "\$PAIR_BIN" wait --as claude; codex-to-claude \S+ \(awaiting claude's review\): for reference; cite it in your own review request\./);
+});
+
+test("pair stop during a handoff turn stops the turn's whole process group before it returns, and keeps the last author's record", { timeout: 40_000 }, async (t) => {
+  const codexId = "0199aaaa-1111-7222-8333-44445555666a";
+  const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: codexId }, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  const before = readFileSync(join(f.stateDir(), "author.json"), "utf8");
+  const start = spawn(process.execPath, [CLI, "start", "claude", "--handoff", "turn", "--claude", f.fake, "--codex", f.fake, "--grace", "0.15", "-y"], {
+    cwd: f.root, env: { ...f.env, TEST_SCENARIO: "brief", TEST_HANDOFF: "hang" }, stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  start.stderr.on("data", (data) => { stderr += data; });
+  const exited = new Promise((resolve) => start.once("close", resolve));
+  await until(() => existsSync(f.file("handoff-helper.pid")), "the handoff turn's helper runs");
+  const helper = f.read("handoff-helper.pid");
+  const stopped = spawnSync(process.execPath, [CLI, "stop"], { cwd: f.root, env: f.env, encoding: "utf8", timeout: 20_000 });
+  assert.equal(stopped.status, 0, stopped.stderr);
+  assert.match(stopped.stdout, new RegExp(`managed agent cleanup completed\n {2}last author session: ${codexId}`), "the Codex author is still the one to restart");
+  const left = spawnSync("ps", ["-o", "stat=", "-p", helper], { encoding: "utf8" }).stdout.trim();
+  assert.ok(left === "" || left.startsWith("Z"), `the helper holding the turn's stdout is gone (ps: ${left})`);
+  await exited;
+  assert.match(stderr, /pair: no handoff \(auto mode stopped\); continuing from pair's records\n/);
+  assert.equal(readFileSync(join(f.stateDir(), "author.json"), "utf8"), before, "a start stopped before its author launched leaves the record alone");
+});
+
+test("a handoff turn's own checkout changes aren't the new author's work, and a note too long to hand over falls back to the records", { timeout: 40_000 }, async (t) => {
+  const codexId = "0199aaaa-1111-7222-8333-44445555666b";
+  const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: codexId }, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  const started = startAgain(f, ["claude", "--handoff", "turn"], { TEST_HANDOFF: "edit-long" });
+  assert.equal(started.status, 0, started.stderr);
+  assert.match(started.stderr, /pair: handoff turn used tokens 12K in \(75% cached\), 300 out\npair: no handoff \(the note was \d+ characters encoded, over the 32000 pair can hand over\); continuing from pair's records\n/);
+  assert.match(f.read("brief.out"), new RegExp(`^Continue the task that codex \\(session ${codexId}\\)`), "pair brief still delivers the continuation");
+  const record = authorRecord(f);
+  assert.equal(record.worked, undefined, "the turn's edit isn't the Claude author's work");
+  assert.deepEqual(record.endFingerprint, record.startFingerprint);
 });
