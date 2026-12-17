@@ -62,7 +62,11 @@ import { promisify } from 'node:util';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const exec = promisify(execFile);
-if (process.argv[2] === '--version') { console.log(process.env.TEST_CODEX_VERSION ?? 'codex-cli 0.177.4'); process.exit(0); }
+if (process.argv[2] === '--version') {
+  await new Promise((resolve) => setTimeout(resolve, Number(process.env.TEST_CODEX_VERSION_DELAY ?? 0)));
+  process.stdout.write((process.env.TEST_CODEX_VERSION ?? 'codex-cli 0.177.4') + '\\n', () => process.exit(Number(process.env.TEST_CODEX_VERSION_STATUS ?? 0)));
+  await new Promise(() => {});
+}
 const root = process.env.TEST_ROOT;
 // Whole or absent: tests read a file as soon as it exists.
 const write = (name, value) => { const path = join(root, name), tmp = path + '.' + process.pid + '.tmp'; writeFileSync(tmp, String(value)); renameSync(tmp, path); };
@@ -1324,15 +1328,22 @@ test("pair ignores an author ID that isn't a UUID, and a stale one from pair sta
   }
 });
 
-test("a Codex 0.178 author resumes without --add-dir, which it would refuse, keeping the roots its conversation saved", { timeout: 15_000 }, async (t) => {
-  const id = "01a18aac-6f8a-70d1-86ce-9728073a8694";
-  const f = fixture(t, { author: "codex", scenario: "hold", authorArgs: ["resume", id], extraEnv: { TEST_CODEX_VERSION: "codex-cli 0.178.0" } });
-  await until(() => existsSync(f.file("author.args.json")), "author started");
-  const args = JSON.parse(f.read("author.args.json"));
-  assert.deepEqual(args.slice(0, 4), ["resume", id, "--cd", realpathSync(f.root)]);
-  assert.ok(!args.includes("--add-dir"), "Cannot confirm --add-dir in the current workspace before resuming");
-  await f.command(["stop"]);
-});
+for (const [label, env, addDir] of [
+  // A slow probe runs before the guardian, whose heartbeat it would otherwise hold up past its five seconds.
+  ["a slow codex-cli 0.178.0", { TEST_CODEX_VERSION: "codex-cli 0.178.0", TEST_CODEX_VERSION_DELAY: "6500" }, false],
+  ["a failed probe", { TEST_CODEX_VERSION: "codex-cli 0.178.0", TEST_CODEX_VERSION_STATUS: "1" }, true],
+  ["a wrapper's own version before codex-cli 0.177.4", { TEST_CODEX_VERSION: "wrapper 9.9.9\ncodex-cli 0.177.4" }, true],
+]) {
+  test(`a resumed Codex author gets --add-dir only below 0.178, which refuses one it can't confirm: ${label}`, { timeout: 30_000 }, async (t) => {
+    const id = "01a18aac-6f8a-70d1-86ce-9728073a8694";
+    const f = fixture(t, { author: "codex", scenario: "hold", authorArgs: ["resume", id], extraEnv: env });
+    await until(() => existsSync(f.file("author.args.json")), "author started", 20_000);
+    const args = JSON.parse(f.read("author.args.json"));
+    assert.deepEqual(args.slice(0, 4), ["resume", id, "--cd", realpathSync(f.root)]);
+    assert.equal(args.includes("--add-dir"), addDir);
+    await f.command(["stop"]);
+  });
+}
 
 test("a codex author resumes by ID, and pair stop can resume it again", { timeout: 15_000 }, async (t) => {
   const id = "01a18aac-6f8a-70d1-86ce-9728073a8693";

@@ -326,7 +326,10 @@ Each auto-mode agent gets write access to its own channel only: Claude through `
 `--add-dir`. A serving author's grant is pair's home, where its subagents' channels are. Codex 0.178.0
 keeps a resumed conversation's saved workspace roots and refuses an `--add-dir` it can't confirm
 there before resuming, so pair checks `codex --version` and leaves `--add-dir` out of a resumed Codex
-author's arguments for those versions: a conversation pair started has the channel among its roots. A Claude
+author's arguments for those versions: a conversation pair started has the channel among its roots.
+The probe runs before the guardian, whose heartbeat it must not hold up, and counts only a successful
+`codex-cli X.Y.Z` line. A resume doesn't narrow the saved roots either: a conversation started with
+`--serve-worktrees` keeps pair's home writable when resumed without it. A Claude
 reviewer's `--allowedTools` names the run's wrapper path inside comma-joined rules, so pair start
 refuses a path with a comma or a parenthesis rather than let it end a rule early.
 

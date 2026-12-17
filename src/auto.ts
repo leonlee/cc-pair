@@ -1,4 +1,4 @@
-import { spawn, spawnSync, fork, execFile, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, fork, execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID, createHash } from "node:crypto";
 import { accessSync, appendFileSync, chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
@@ -1228,11 +1228,15 @@ function runHandoffTurn(executable: string, args: string[], cwd: string, env: No
 
 /**
  * Whether this Codex resumes a conversation with the workspace roots it saved (0.178.0 and later), and refuses an
- * --add-dir it can't confirm among them before resuming. False when its version can't be read.
+ * --add-dir it can't confirm among them before resuming. False unless `codex --version` succeeds with a codex-cli line.
  */
-function keepsSavedRoots(codex: string): boolean {
-  const version = /(\d+)\.(\d+)\.\d+/.exec(spawnSync(codex, ["--version"], { encoding: "utf8", timeout: 10_000 }).stdout ?? "");
-  return version !== null && (Number(version[1]) > 0 || Number(version[2]) >= 178);
+function keepsSavedRoots(codex: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile(codex, ["--version"], { encoding: "utf8", timeout: 10_000 }, (error, stdout) => {
+      const version = error ? null : /^codex-cli (\d+)\.(\d+)\.\d+/m.exec(stdout);
+      resolve(version !== null && (Number(version[1]) > 0 || Number(version[2]) >= 178));
+    });
+  });
 }
 
 /** One headless handoff turn's limit: a note, not a task. */
@@ -1955,6 +1959,10 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       if (stopping) { return authorCode; }
       continuation = continueText(source, note, digest(), options.openThreads(), authorName, reviewerName);
     }
+    // Before the guardian, whose heartbeat must not wait on it: Codex 0.178.0 keeps a resumed conversation's saved roots,
+    // the channel among them when pair started it, and stops on an --add-dir it can't confirm there.
+    const savedRoots = options.author === "codex" && options.session.kind === "resume" && await keepsSavedRoots(paths.codex!);
+    if (stopping) { return authorCode; }
     // From here the author is this worktree's: what a handoff turn's hooks changed isn't its work.
     launchedAt = new Date().toISOString();
     startFingerprint = digest();
@@ -2118,9 +2126,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       // --cd: a resumed Codex session may otherwise switch to the directory it was recorded in, off this channel.
       // The Codex TUI may run its session on Codex's shared app-server daemon, whose commands get the daemon's
       // environment instead of this one; pair's variables also go in as config, which reaches the session's commands.
-      // Codex 0.178.0 keeps a resumed conversation's saved roots, the channel among them when pair started it, and
-      // stops on an --add-dir it can't confirm there.
-      : [...options.authorArgs, "--cd", options.root, ...(options.session.kind === "resume" && keepsSavedRoots(paths.codex!) ? [] : ["--add-dir", channelGrant]), ...codexShellEnv(authorEnv), "--", `Before taking any other action, run "$PAIR_BIN" brief and follow what it prints: this launch's pair instructions, which supersede earlier pair launch instructions. If it fails, read the instruction file at ${JSON.stringify(briefFile)} instead and follow it; if you cannot read that either, report that and stop.`];
+      : [...options.authorArgs, "--cd", options.root, ...(savedRoots ? [] : ["--add-dir", channelGrant]), ...codexShellEnv(authorEnv), "--", `Before taking any other action, run "$PAIR_BIN" brief and follow what it prints: this launch's pair instructions, which supersede earlier pair launch instructions. If it fails, read the instruction file at ${JSON.stringify(briefFile)} instead and follow it; if you cannot read that either, report that and stop.`];
     if (options.author === "claude") console.error(`pair: for this session only, Claude's sandbox.network.allowUnixSockets includes ${path} and sandbox.filesystem.allowWrite includes ${channelGrant}`);
     sendGuardian({ type: "launch", job: { id: "author", executable: paths[options.author]!, args: authorArgs, cwd: options.root, env: authorEnv, interactive: true, timeoutMs: 0 } satisfies Job });
     state.phase = "idle";

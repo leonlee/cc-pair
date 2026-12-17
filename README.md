@@ -920,7 +920,8 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
 - **Channel access.** In auto mode each agent may write only its own channel: a Claude author or
   reviewer through `--settings` (`sandbox.filesystem.allowWrite`), a Codex author or reviewer
   through `--add-dir`, or, for a Codex 0.178.0 author it resumes, through the roots its conversation
-  saved when pair started it. With `--serve-worktrees` the author's grant is pair's home, since its
+  saved when pair started it. Those saved roots aren't narrowed on resume: a Codex 0.178.0
+  conversation started with `--serve-worktrees` keeps pair's home writable when resumed without it. With `--serve-worktrees` the author's grant is pair's home, since its
   subagents write their worktrees' channels there. A user-wide grant to all of pair's home, which
   manual mode needs, would widen this again; auto mode doesn't need it.
 - **Terminal output.** `pair wait`, `pair history` and `pair status` show agent-written control
