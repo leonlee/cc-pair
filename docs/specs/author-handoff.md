@@ -94,7 +94,9 @@ named as well, as a **later run**: it may have done work pair couldn't see (a ki
 The continuation applies when the conversation about to start isn't the source's: a new conversation,
 or a resume of another ID. Codex A → Claude B → `pair start codex -- resume A`: the source is B. An
 unknown incoming ID (Claude `--continue`) counts as another conversation. Resuming the source itself
-needs nothing. Without a source there is nothing to continue.
+needs nothing, and so does resuming a conversation that already continued from this source: its run
+records the source's key (`continued`), and later runs of the same conversation keep it. Without a
+source there is nothing to continue.
 
 **Open threads**: every lane of the channel awaiting a review or a response, read at start.
 

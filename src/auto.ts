@@ -951,6 +951,8 @@ interface AuthorRecord {
   /** The latest run that worked (sent a review request or response, or changed the checkout), and the latest earlier run with a transcript. */
   worked?: AuthorRecord;
   recent?: AuthorRecord;
+  /** The key of the source whose task this conversation continued: resuming it with that source still the last asks nothing. */
+  continued?: string;
 }
 
 function writeAuthorRecord(stateDir: string, record: AuthorRecord): void {
@@ -969,7 +971,7 @@ function validRecord(value: unknown, root: string, nested = false): AuthorRecord
   if (typeof value !== "object" || value === null) {
     return undefined;
   }
-  const { backend, worktree, session, learned, note, at, restart, start, name, run, launchedAt, startFingerprint, endFingerprint } = value as Record<string, unknown>;
+  const { backend, worktree, session, learned, note, at, restart, start, name, run, launchedAt, startFingerprint, endFingerprint, continued } = value as Record<string, unknown>;
   const valid = (backend === "claude" || backend === "codex") && worktree === root && typeof at === "string"
     && (session === null || (typeof session === "string" && UUID.test(session)))
     && (learned === null || learned === "generated" || learned === "resume-arg" || learned === "author-env")
@@ -977,7 +979,8 @@ function validRecord(value: unknown, root: string, nested = false): AuthorRecord
     && (start === undefined || (Array.isArray(start) && start.every((arg) => typeof arg === "string")))
     && (name === undefined || typeof name === "string") && (run === undefined || typeof run === "string")
     && (launchedAt === undefined || typeof launchedAt === "string")
-    && (startFingerprint === undefined || isDigest(startFingerprint)) && (endFingerprint === undefined || isDigest(endFingerprint));
+    && (startFingerprint === undefined || isDigest(startFingerprint)) && (endFingerprint === undefined || isDigest(endFingerprint))
+    && (continued === undefined || typeof continued === "string");
   if (!valid) {
     return undefined;
   }
@@ -1045,7 +1048,8 @@ function sourceOf(record: AuthorRecord | undefined, root: string, incoming: Auth
   const latest = hasTranscript(record) ? record : record.recent;
   const source = handoffRun(worked ?? latest ?? record, root);
   const resumed = incoming.kind === "resume" ? incoming.id : undefined;
-  if (resumed !== undefined && resumed === source.session) {
+  // Resuming the source, or a conversation that already continued from it, hands nothing over.
+  if (resumed !== undefined && (resumed === source.session || [record, record.recent].some((each) => each?.session === resumed && each.continued === source.key))) {
     return undefined;
   }
   const later = latest && latest.session !== source.session && latest.session !== resumed && hasTranscript(latest) ? handoffRun(latest, root) : undefined;
@@ -1729,6 +1733,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   let worked = false; // a managed send from this run, or a checkout changed from launch to exit
   // From the record this run replaces: the run that last worked, and the latest one with a transcript (spec §2).
   let carried: Pick<AuthorRecord, "worked" | "recent"> = {};
+  let continued: string | undefined; // the source key whose task this conversation continued
   const digest = (): Digest => {
     try { return options.fingerprint(options.root); }
     catch (error) { return { kind: "unavailable", reason: errorMessage(error) }; }
@@ -1753,6 +1758,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       note: session.kind === "unknown" ? session.why : null, at: new Date().toISOString(),
       restart: authorId ? `cd ${shellWord(options.root)} && pair start ${[...start, "--", ...selector(authorId)].map(shellWord).join(" ")}` : null,
       start, name: authorName, run, launchedAt,
+      ...(continued ? { continued } : {}),
       ...(startFingerprint ? { startFingerprint } : {}),
       ...(endFingerprint ? { endFingerprint } : {}),
     };
@@ -1850,6 +1856,9 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     if (requestedRun !== run || typeof id !== "string" || !UUID.test(id) || id === authorId) {
       return;
     }
+    if (authorId !== undefined) {
+      continued = undefined; // a /clear or a fork: the new conversation doesn't hold the handoff
+    }
     authorId = id;
     learned = "author-env";
     state.authorSession = `${id} (reported by the author)`;
@@ -1879,6 +1888,9 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       const recent = previous.session && transcriptPath(previous.backend, previous.session, options.root) ? bare(previous) : previous.recent;
       carried = { ...(lastWorked ? { worked: lastWorked } : {}), ...(recent ? { recent } : {}) };
     }
+    // The task this conversation continues now, or that an earlier run of it continued.
+    const resumedId = session.kind === "resume" ? session.id : undefined;
+    continued = options.handoff?.key ?? (resumedId === undefined ? undefined : [previous, previous?.recent].find((each) => each?.session === resumedId)?.continued);
     saveState(options.stateDir, state); // the guardian's cleanup needs it, so startup fails without it
     server.on("connection", (socket) => answer(socket, async (request) => {
       if (request.action === "status") return { state };

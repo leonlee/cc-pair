@@ -390,7 +390,9 @@ checkout changed from its launch to its exit. A launch that failed or only ran `
 replace it. When nothing has worked yet, the last author with a transcript is used, such as one
 that only discussed the task with you. A later conversation with a transcript that pair didn't see
 work (it only talked, or was killed) is named too. Returning to a conversation by resuming it (`pair start codex -- resume <id>`)
-continues from whatever worked since; resuming the last author's own conversation asks nothing.
+continues from whatever worked since. Resuming the last author's own conversation asks nothing, and
+neither does resuming one that already continued its task (`pair start codex --resume` after a
+switch).
 
 The turn runs like any session of that CLI: hooks, MCP servers and other integrations that you or
 your organization configured for it still apply. pair turns off only the tools and saving.

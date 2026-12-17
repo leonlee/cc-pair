@@ -408,7 +408,10 @@ run that worked; a record from before these fields counts as its own `worked`.
 
 `pair start` picks the source before asking anything: `worked`, else the latest known run with a
 transcript, else the current record for its pointers only. It names a later run with a transcript
-when one differs from the source, and offers nothing when the incoming conversation is the source.
+when one differs from the source, and offers nothing when the incoming conversation is the source,
+or one whose record says it already continued from this source (`continued`, the source's key,
+kept by later runs of the same conversation and dropped when the author's ID changes, as after a
+`/clear`).
 After the question, with the socket held, the owner reads the record again and stops if the source
 changed meanwhile, so a start that raced it can't hand over the wrong run.
 

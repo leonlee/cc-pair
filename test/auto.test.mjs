@@ -2699,3 +2699,29 @@ test("a helper that left the handoff turn's process group can't hold the start o
   assert.match(started.stderr, /pair: handoff from codex:\n\n## Goal\nShip the parser/, "the CLI's result stands");
   assert.match(f.read("brief.out"), /It wrote this handoff at/);
 });
+
+test("resuming a conversation that already continued the last author's task asks nothing; a new one is still asked", { timeout: 60_000 }, async (t) => {
+  // A Claude author that sends requests: the source for later switches.
+  const f = fixture(t, { git: true, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  const source = authorRecord(f);
+  const codexId = "0199aaaa-1111-7222-8333-44445555666d";
+  // A new Codex conversation continues it, and only runs pair brief: Claude stays the source.
+  const switched = startAgain(f, ["codex", "--handoff", "records"], { TEST_AUTHOR_SESSION: codexId });
+  assert.equal(switched.status, 0, switched.stderr);
+  assert.match(f.read("brief.out"), /Continue the task that claude/);
+  assert.equal(authorRecord(f).continued, `${source.run}/${source.session}`);
+  // Resuming that Codex conversation: it already has the task.
+  const resumed = startAgain(f, ["codex", "--resume"], { TEST_AUTHOR_SESSION: codexId });
+  assert.equal(resumed.status, 0, resumed.stderr);
+  assert.doesNotMatch(resumed.stderr, /pair: {3}last author|not continuing/, "no continuation offered");
+  assert.match(f.read("brief.out"), /\n\nWait for the user's task\.\n$/);
+  assert.equal(authorRecord(f).continued, `${source.run}/${source.session}`, "a later run of the same conversation keeps it");
+  const again = startAgain(f, ["codex", "--resume", "--handoff", "records"], { TEST_AUTHOR_SESSION: codexId });
+  assert.match(again.stderr, /nothing to continue/);
+  // A new Codex conversation knows nothing yet.
+  const fresh = startAgain(f, ["codex"], { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-44445555666e" });
+  assert.equal(fresh.status, 0, fresh.stderr);
+  assert.match(fresh.stderr, new RegExp(`pair: {3}last author claude \\(session ${source.session}[^]*pair: not continuing the last author's task`));
+  assert.equal(authorRecord(f).continued, undefined);
+});
