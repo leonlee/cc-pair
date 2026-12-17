@@ -3846,8 +3846,8 @@ async function main(argv: string[]): Promise<number> {
         const author = cli === "claude" ? process.env.CLAUDE_CODE_SESSION_ID : process.env.CODEX_THREAD_ID;
         try {
           const reply = await autoCall(owner, { action: "brief", run: process.env.PAIR_AUTO_RUN, root, author });
-          if (typeof reply.text !== "string") { throw new Error(reply.error ?? "the auto owner sent no instructions"); }
-          console.log(reply.text);
+          if (typeof reply.file !== "string") { throw new Error(reply.error ?? "the auto owner sent no instructions"); }
+          console.log(readFileSync(reply.file, "utf8"));
         } catch (error) { throw new PairError(`pair brief failed: ${errorMessage(error)}`); }
         return 0;
       }

@@ -393,8 +393,9 @@ with `--append-system-prompt-file`. Codex has no append-from-file option (its in
 replaces Codex's own), so its first message tells it to run `pair brief`, which prints them, and
 names the file as the fallback; `PAIR_AUTO_PROMPT_FILE` lets the instructions reread it after
 compaction. Claude's first message tells it to run `pair brief` too. `brief` goes through the
-owner's socket with the run's ID: it reports the conversation and returns this launch's text, so
-anything a launch adds (the handoff below) never reaches a command line.
+owner's socket with the run's ID: it reports the conversation and gets the path of this launch's
+text, a file in the run directory (the Codex fallback names it too), so anything a launch adds (the
+handoff below) never reaches a command line and no socket limit applies to it.
 
 ### Changing the author
 
@@ -414,7 +415,8 @@ changed meanwhile, so a start that raced it can't hand over the wrong run.
 The handoff turn runs in the foreground, before the guardian is forked: Ctrl-C there skips the turn
 instead of stopping the session. Like a reviewer, it gets its own process group, stopped as a whole
 (a hook's helper too) when the CLI exits, at the time limit, or on `pair stop`, which waits for it;
-its pipes are read for at most a second after the group is killed. The run's record, launch time
+its pipes are read for at most a second after the CLI exits or the group is killed, so a helper
+that left the group can't hold the start, and the CLI's result stands. The run's record, launch time
 and launch fingerprint are written only after the turn, as the author launches, so a start stopped
 during the turn leaves the last author's record, and a hook's edit during the turn isn't the new
 author's work. It is one headless turn on the source conversation that changes
@@ -423,8 +425,7 @@ Codex with `--sandbox read-only exec fork <id> --ephemeral`, a fork because Code
 `--ephemeral` to a resume. It runs with the user's configuration, hooks and integrations included:
 pair turns off only tools and saving. The prompt gives the checkout's HEAD, short status and open
 threads. Its JSON stream gives the note and the usage, printed for every attempt; there is no
-retry, and a failure falls back to the records. A note over 32,000 characters JSON-encoded counts
-as a failure: `pair brief` delivers it with the instructions in one socket reply, limited to 64 KiB. The note is saved as `handoff.json` with the
+retry, and a failure falls back to the records. The note is saved as `handoff.json` with the
 source's key (run and session) and reused while the key matches. `pair brief` gives the new author
 the note, the transcript paths, each open thread and what to do with it, and how the checkout
 compares with the note and the source's exit. A reviewer's round prompt stays on its command

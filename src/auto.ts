@@ -1179,7 +1179,11 @@ function runHandoffTurn(executable: string, args: string[], cwd: string, env: No
     child.once("error", (error) => { reason ??= error.message; finish(); });
     child.once("exit", (code, signal) => {
       exit = { code, signal };
-      if (group(0)) { stop(); } // a finished CLI may leave a hook's helper behind
+      if (group(0)) {
+        stop(); // a finished CLI may leave a hook's helper behind
+      } else {
+        drain ??= setTimeout(finish, 1000); // one that left the group may still hold the pipes; the CLI's result stands
+      }
     });
     child.once("close", () => { if (!group(0)) { finish(); } });
   });
@@ -1187,8 +1191,6 @@ function runHandoffTurn(executable: string, args: string[], cwd: string, env: No
 
 /** One headless handoff turn's limit: a note, not a task. */
 export const HANDOFF_TURN_MS = 300_000;
-/** A note's limit, JSON-encoded: pair brief's reply holds it and the author instructions within the socket's 64 KiB. */
-const HANDOFF_NOTE_SIZE = 32_000;
 
 /** pair start --resume: the author arguments that resume the conversation last recorded for root. */
 export function withRecordedSession(author: Agent, args: string[], stateDir: string, root: string): { args: string[]; id: string; at: string; start?: string[] } {
@@ -1749,7 +1751,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     worked = true;
     recordAuthor((problem) => log(`pair: ${problem}\n`));
   };
-  let briefText = ""; // what pair brief prints, set before the author launches
+  const briefFile = join(runDir, "brief.md"); // what pair brief prints, written before the author launches; a file, so no socket limit applies
   let stopTurn: ((reason: string) => void) | undefined; // a running handoff turn
   let turnDone: Promise<unknown> | undefined; // settles once that turn's process group is gone
   // The handoff turn (spec §5): announced, skippable, shown, its tokens reported, and never retried.
@@ -1804,11 +1806,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     // Every attempted turn reports its usage, finished or not.
     const usage = outcome.tokens ? `pair: handoff turn used ${describeTokens(outcome.tokens)}` : "pair: handoff turn usage unknown (the CLI reported none)";
     const stderr = ran.stderr.trim().split("\n").at(-1);
-    const size = outcome.note === undefined ? 0 : JSON.stringify(outcome.note).length;
-    const failed = ran.reason ?? (ran.code !== 0 ? outcome.error ?? `${from.cli} exited ${ran.code ?? ran.signal}${stderr ? `: ${stderr}` : ""}`
-      : !outcome.note ? "the note was empty"
-      // pair brief delivers it through the owner's socket, whose replies stop at 64 KiB, with the instructions.
-      : size > HANDOFF_NOTE_SIZE ? `the note was ${size} characters encoded, over the ${HANDOFF_NOTE_SIZE} pair can hand over` : undefined);
+    const failed = ran.reason ?? (ran.code !== 0 ? outcome.error ?? `${from.cli} exited ${ran.code ?? ran.signal}${stderr ? `: ${stderr}` : ""}` : outcome.note ? undefined : "the note was empty");
     if (failed) {
       console.error(usage);
       return records(excerpt(failed));
@@ -1882,7 +1880,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       if (request.action === "brief") {
         if (request.run !== run) { throw new Error("this author belongs to a different auto run"); }
         if (request.root === undefined || request.root === options.root) { learnAuthor(request.author, request.run); }
-        return { text: briefText };
+        return { file: briefFile };
       }
       return { error: "unknown auto action" };
     }));
@@ -2044,7 +2042,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     if (options.author === "codex") authorEnv.PAIR_AUTO_PROMPT_FILE = authorPromptFile;
     // pair brief gives the instructions Codex has no option for, and any task to continue; it also reports the conversation (spec §1).
     const waitOrContinue = continuation ?? "Wait for the user's task.";
-    briefText = options.author === "codex" ? `${authorPrompt}\n\n${waitOrContinue}` : waitOrContinue;
+    writeFileSync(briefFile, options.author === "codex" ? `${authorPrompt}\n\n${waitOrContinue}` : waitOrContinue, { mode: 0o600 });
     const authorArgs = options.author === "claude"
       ? [
         ...options.authorArgs, ...(options.session.kind === "new" ? ["--session-id", options.session.id] : []),
@@ -2056,7 +2054,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       // --cd: a resumed Codex session may otherwise switch to the directory it was recorded in, off this channel.
       // The Codex TUI may run its session on Codex's shared app-server daemon, whose commands get the daemon's
       // environment instead of this one; pair's variables also go in as config, which reaches the session's commands.
-      : [...options.authorArgs, "--cd", options.root, "--add-dir", channelGrant, ...codexShellEnv(authorEnv), "--", `Before taking any other action, run "$PAIR_BIN" brief and follow what it prints: this launch's pair instructions, which supersede earlier pair launch instructions. If it fails, read the instruction file at ${JSON.stringify(authorPromptFile)} instead and follow it; if you cannot read that either, report that and stop.`];
+      : [...options.authorArgs, "--cd", options.root, "--add-dir", channelGrant, ...codexShellEnv(authorEnv), "--", `Before taking any other action, run "$PAIR_BIN" brief and follow what it prints: this launch's pair instructions, which supersede earlier pair launch instructions. If it fails, read the instruction file at ${JSON.stringify(briefFile)} instead and follow it; if you cannot read that either, report that and stop.`];
     if (options.author === "claude") console.error(`pair: for this session only, Claude's sandbox.network.allowUnixSockets includes ${path} and sandbox.filesystem.allowWrite includes ${channelGrant}`);
     sendGuardian({ type: "launch", job: { id: "author", executable: paths[options.author]!, args: authorArgs, cwd: options.root, env: authorEnv, interactive: true, timeoutMs: 0 } satisfies Job });
     state.phase = "idle";

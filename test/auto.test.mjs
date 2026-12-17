@@ -85,6 +85,12 @@ if (process.argv.includes('--no-session-persistence') || process.argv.includes('
     await out([codex ? {type:'turn.failed', error:{message:"You've hit your usage limit."}} : {type:'result', is_error:true, result:'Credit balance is too low'}]);
     process.exit(1);
   }
+  if (process.env.TEST_HANDOFF === 'linger') {
+    // A helper that left the turn's process group and holds its stdout after the CLI answers.
+    const helper = spawn(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], {detached:true, stdio:['ignore', 'inherit', 'ignore']});
+    write('handoff-helper.pid', helper.pid);
+    helper.unref();
+  }
   if (process.env.TEST_HANDOFF === 'hang') {
     // A hook's helper that holds the CLI's stdout, and a CLI that never answers.
     const helper = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio:['ignore', 'inherit', 'inherit']});
@@ -1141,7 +1147,10 @@ test("a Codex author's command line points at its instructions and names no pair
   assert.ok(!args.some((arg) => /pair (wait|send)/.test(arg)), "no pair command on the author's command line, where pkill -f would match it");
   const file = JSON.parse(f.read("author.env.json")).PAIR_AUTO_PROMPT_FILE;
   assert.equal(args.at(-2), "--");
-  assert.ok(args.at(-1).includes(`read the instruction file at ${JSON.stringify(file)}`));
+  // If pair brief fails, the file it prints: the instructions, then this launch's task (here, waiting for one).
+  const brief = join(dirname(file), "brief.md");
+  assert.ok(args.at(-1).includes(`read the instruction file at ${JSON.stringify(brief)}`));
+  assert.equal(readFileSync(brief, "utf8"), `${readFileSync(file, "utf8")}\n\nWait for the user's task.`);
   assert.ok(args.some((arg) => arg.startsWith("shell_environment_policy.set.PAIR_AUTO_PROMPT_FILE=")), "commands on Codex's shared daemon get the path too");
   const prompt = f.read("author.prompt");
   assert.ok(prompt.includes(FAILED_REVIEW_RULE.replaceAll("{{AGENT}}", "codex")));
@@ -2663,15 +2672,27 @@ test("pair stop during a handoff turn stops the turn's whole process group befor
   assert.equal(readFileSync(join(f.stateDir(), "author.json"), "utf8"), before, "a start stopped before its author launched leaves the record alone");
 });
 
-test("a handoff turn's own checkout changes aren't the new author's work, and a note too long to hand over falls back to the records", { timeout: 40_000 }, async (t) => {
+test("a handoff turn's own checkout changes aren't the new author's work, and pair brief delivers a long note", { timeout: 40_000 }, async (t) => {
   const codexId = "0199aaaa-1111-7222-8333-44445555666b";
   const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: codexId }, setup: transcripts });
   assert.equal((await f.completed).code, 0, f.output());
   const started = startAgain(f, ["claude", "--handoff", "turn"], { TEST_HANDOFF: "edit-long" });
   assert.equal(started.status, 0, started.stderr);
-  assert.match(started.stderr, /pair: handoff turn used tokens 12K in \(75% cached\), 300 out\npair: no handoff \(the note was \d+ characters encoded, over the 32000 pair can hand over\); continuing from pair's records\n/);
-  assert.match(f.read("brief.out"), new RegExp(`^Continue the task that codex \\(session ${codexId}\\)`), "pair brief still delivers the continuation");
+  assert.match(started.stderr, /pair: handoff turn used tokens 12K in \(75% cached\), 300 out\n/);
+  assert.match(f.read("brief.out"), new RegExp(`^Continue the task that codex \\(session ${codexId}\\)[^]*## Goal\\nx{40000}\\n`), "the whole note, past the socket's limit");
   const record = authorRecord(f);
   assert.equal(record.worked, undefined, "the turn's edit isn't the Claude author's work");
   assert.deepEqual(record.endFingerprint, record.startFingerprint);
+});
+
+test("a helper that left the handoff turn's process group can't hold the start once the CLI has answered", { timeout: 40_000 }, async (t) => {
+  const f = fixture(t, { author: "codex", scenario: "brief", git: true, extraEnv: { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-44445555666c" }, setup: transcripts });
+  assert.equal((await f.completed).code, 0, f.output());
+  const begun = Date.now();
+  const started = startAgain(f, ["claude", "--handoff", "turn"], { TEST_HANDOFF: "linger" });
+  t.after(() => { try { process.kill(Number(f.read("handoff-helper.pid"))); } catch {} });
+  assert.equal(started.status, 0, started.stderr);
+  assert.ok(Date.now() - begun < 15_000, "not held for the helper's minute");
+  assert.match(started.stderr, /pair: handoff from codex:\n\n## Goal\nShip the parser/, "the CLI's result stands");
+  assert.match(f.read("brief.out"), /It wrote this handoff at/);
 });
