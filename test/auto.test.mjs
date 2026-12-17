@@ -102,7 +102,7 @@ if (process.argv.includes('--no-session-persistence') || process.argv.includes('
   if (process.env.TEST_HANDOFF === 'edit-long') writeFileSync(join(process.cwd(), 'edit.txt'), 'by a hook');
   const note = process.env.TEST_HANDOFF === 'edit-long' ? '## Goal\\n' + 'x'.repeat(40000) : '## Goal\\nShip the parser\\n## Next\\nRun the parser tests';
   await out(codex
-    ? [{type:'thread.started', thread_id:'22222222-2222-4222-8222-222222222222'}, {type:'item.completed', item:{type:'agent_message', text:note}}, {type:'turn.completed', usage:{input_tokens:12000, cached_input_tokens:9000, output_tokens:300}}]
+    ? [{type:'thread.started', thread_id:'22222222-2222-4222-8222-222222222222'}, {type:'item.completed', item:{type:'agent_message', text:note}}, {type:'turn.completed', usage:{input_tokens:112000, cached_input_tokens:99000, output_tokens:1300}}]
     : [{type:'system', subtype:'init', session_id:'22222222-2222-4222-8222-222222222222'}, {type:'result', subtype:'success', is_error:false, result:note, usage:{input_tokens:1000, cache_creation_input_tokens:2000, cache_read_input_tokens:9000, output_tokens:300}}]);
   process.exit(0);
 }
@@ -198,7 +198,9 @@ if (reviewer) {
   if (process.env.TEST_TRANSCRIPTS && conversation) {
     const dir = cli === 'codex' ? join(process.env.CODEX_HOME, 'sessions', '2026', '12', '17') : join(process.env.CLAUDE_CONFIG_DIR, 'projects', process.cwd().replace(/[^A-Za-z0-9]/g, '-'));
     mkdirSync(dir, {recursive:true});
-    appendFileSync(join(dir, cli === 'codex' ? 'rollout-2026-12-17T00-00-00-' + conversation + '.jsonl' : conversation + '.jsonl'), '{"type":"fixture"}\\n');
+    // A Codex conversation's running total, which a fork of it reports with its own turn added.
+    const total = {type:'event_msg', payload:{type:'token_count', info:{total_token_usage:{input_tokens:100000, cached_input_tokens:90000, output_tokens:1000}}}};
+    appendFileSync(join(dir, cli === 'codex' ? 'rollout-2026-12-17T00-00-00-' + conversation + '.jsonl' : conversation + '.jsonl'), JSON.stringify(cli === 'codex' ? total : {type:'fixture'}) + '\\n');
   }
   if (process.env.TEST_SCENARIO === 'hold') setInterval(()=>{},1000);
   else if (process.env.TEST_SCENARIO === 'brief') {
@@ -2566,6 +2568,7 @@ test("Codex to Claude: the handoff turn on Codex's conversation, shown with its 
   assert.match(failed.stderr, new RegExp(`pair: {3}last author codex \\(session ${codexId}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
   assert.match(failed.stderr, new RegExp(`pair: asking codex \\(session ${codexId}\\) for a handoff: one headless turn on its conversation, which reads its whole context; Ctrl-C skips it\\npair: handoff from codex:\\n\\n## Goal\\nShip the parser\\n## Next\\nRun the parser tests\\n\\npair: handoff turn used tokens 12K in \\(75% cached\\), 300 out\\n`));
   assert.match(failed.stderr, /pair: the claude author couldn't start/);
+  assert.deepEqual(JSON.parse(readFileSync(join(f.stateDir(), "handoff.json"), "utf8")).tokens, { input: 12000, cachedInput: 9000, output: 300 }, "the fork's running total less the source's");
   const [call] = handoffCalls(f);
   assert.deepEqual(call.args.slice(0, 9), ["--sandbox", "read-only", "exec", "--skip-git-repo-check", "fork", codexId, "--ephemeral", "--json", call.args[8]], "a read-only fork that isn't saved");
   assert.match(call.args[8], /^pair is handing the task you were working on in this worktree to a new author, claude \(Claude Code\)[^]*HEAD: [0-9a-f]+ base\ngit status --short:\n/);

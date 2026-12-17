@@ -531,6 +531,21 @@ function tokenTotal(entry: unknown): RoundTokens | undefined {
   return typeof input === "number" && typeof cachedInput === "number" && typeof output === "number" ? { input, cachedInput, output } : undefined;
 }
 
+/** A Codex conversation's last running total, which a fork of it goes on counting from. */
+function codexTotal(file: string): RoundTokens | undefined {
+  try {
+    const lines = readFileSync(file, "utf8").split("\n");
+    for (let index = lines.length - 1; index >= 0; index--) {
+      if (!lines[index]!.includes('"token_count"')) { continue; }
+      try {
+        const total = tokenTotal(JSON.parse(lines[index]!));
+        if (total) { return total; }
+      } catch { /* a line still being written */ }
+    }
+  } catch { /* unreadable: the turn's usage shows as reported */ }
+  return undefined;
+}
+
 /**
  * The tokens a reviewer round used since `since` (its launch), from its CLI's session file. Undefined when
  * the round never reached the model or the file can't tell. Like ranSettings, this reads the CLIs'
@@ -1768,6 +1783,8 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     try { cli = paths[from.cli] ?? executable(from.cli, options[from.cli]); }
     catch (error) { return records(errorMessage(error)); }
     const fingerprint = digest(); // with the facts the note is written from
+    // A Codex fork reports its conversation's running total, the source's included: the turn is what it adds.
+    const base = from.cli === "codex" ? codexTotal(from.transcript) : undefined;
     const git = (args: string[]): string | undefined => { try { return gitIn(options.root, args); } catch { return undefined; } };
     const status = git(["status", "--short"]);
     const lines = status === undefined ? ["(git status failed)"] : status ? status.split("\n") : ["(clean)"];
@@ -1803,8 +1820,12 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       for (const name of ["SIGTERM", "SIGHUP"] as const) { process.removeListener(name, abort); }
     }
     const outcome = handoffOutcome(from.cli, ran.stdout);
+    const reported = outcome.tokens;
+    const tokens = reported && base && reported.input >= base.input && reported.cachedInput >= base.cachedInput && reported.output >= base.output
+      ? { input: reported.input - base.input, cachedInput: reported.cachedInput - base.cachedInput, output: reported.output - base.output }
+      : reported; // a total that started from zero is the turn's own
     // Every attempted turn reports its usage, finished or not.
-    const usage = outcome.tokens ? `pair: handoff turn used ${describeTokens(outcome.tokens)}` : "pair: handoff turn usage unknown (the CLI reported none)";
+    const usage = tokens ? `pair: handoff turn used ${describeTokens(tokens)}` : "pair: handoff turn usage unknown (the CLI reported none)";
     const stderr = ran.stderr.trim().split("\n").at(-1);
     const failed = ran.reason ?? (ran.code !== 0 ? outcome.error ?? `${from.cli} exited ${ran.code ?? ran.signal}${stderr ? `: ${stderr}` : ""}` : outcome.note ? undefined : "the note was empty");
     if (failed) {
@@ -1815,7 +1836,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     // The model's text, shown with control characters removed, newlines kept.
     console.error(`pair: handoff from ${name}:\n\n${note.trim().replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")}\n`);
     console.error(usage);
-    const saved: SavedHandoff = { key: from.key, cli: from.cli, at: new Date().toISOString(), fingerprint, ...(outcome.tokens ? { tokens: outcome.tokens } : {}), note };
+    const saved: SavedHandoff = { key: from.key, cli: from.cli, at: new Date().toISOString(), fingerprint, ...(tokens ? { tokens } : {}), note };
     try {
       const file = join(options.stateDir, "handoff.json");
       writeFileSync(`${file}.${process.pid}.tmp`, `${JSON.stringify(saved)}\n`, { mode: 0o600 });

@@ -424,7 +424,9 @@ neither it nor the checkout: Claude with `-p --resume <id> --no-session-persiste
 Codex with `--sandbox read-only exec fork <id> --ephemeral`, a fork because Codex doesn't apply
 `--ephemeral` to a resume. It runs with the user's configuration, hooks and integrations included:
 pair turns off only tools and saving. The prompt gives the checkout's HEAD, short status and open
-threads. Its JSON stream gives the note and the usage, printed for every attempt; there is no
+threads. Its JSON stream gives the note and the usage, printed for every attempt (a Codex fork reports
+its conversation's running total, the source's included, so pair subtracts the source transcript's
+last total); there is no
 retry, and a failure falls back to the records. The note is saved as `handoff.json` with the
 source's key (run and session) and reused while the key matches. `pair brief` gives the new author
 the note, the transcript paths, each open thread and what to do with it, and how the checkout
