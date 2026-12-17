@@ -1329,6 +1329,10 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   const reviewer = options.reviewerCli;
   const paths: Partial<Record<Agent, string>> = {};
   for (const cli of new Set([options.author, reviewer])) paths[cli] = executable(cli, options[cli]);
+  // Before the socket, any state and the guardian, so a Ctrl-C while it waits leaves nothing behind: Codex 0.178.0
+  // keeps a resumed conversation's saved roots, the channel among them when pair started it, and stops on an
+  // --add-dir it can't confirm there.
+  const savedRoots = options.author === "codex" && options.session.kind === "resume" && await keepsSavedRoots(paths.codex!);
   const { authorName, reviewerName } = options;
   const run = randomUUID();
   const path = autoSocketPath(options.stateDir, true);
@@ -1959,10 +1963,6 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       if (stopping) { return authorCode; }
       continuation = continueText(source, note, digest(), options.openThreads(), authorName, reviewerName);
     }
-    // Before the guardian, whose heartbeat must not wait on it: Codex 0.178.0 keeps a resumed conversation's saved roots,
-    // the channel among them when pair started it, and stops on an --add-dir it can't confirm there.
-    const savedRoots = options.author === "codex" && options.session.kind === "resume" && await keepsSavedRoots(paths.codex!);
-    if (stopping) { return authorCode; }
     // From here the author is this worktree's: what a handoff turn's hooks changed isn't its work.
     launchedAt = new Date().toISOString();
     startFingerprint = digest();

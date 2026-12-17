@@ -63,6 +63,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFile
 import { dirname, join } from 'node:path';
 const exec = promisify(execFile);
 if (process.argv[2] === '--version') {
+  appendFileSync(join(process.env.TEST_ROOT, 'version.calls'), '1\\n');
   await new Promise((resolve) => setTimeout(resolve, Number(process.env.TEST_CODEX_VERSION_DELAY ?? 0)));
   process.stdout.write((process.env.TEST_CODEX_VERSION ?? 'codex-cli 0.177.4') + '\\n', () => process.exit(Number(process.env.TEST_CODEX_VERSION_STATUS ?? 0)));
   await new Promise(() => {});
@@ -1344,6 +1345,21 @@ for (const [label, env, addDir] of [
     await f.command(["stop"]);
   });
 }
+
+test("Ctrl-C while pair start reads the Codex version leaves no socket behind", { timeout: 40_000 }, async (t) => {
+  const id = "01a18aac-6f8a-70d1-86ce-9728073a8695";
+  const f = fixture(t, { author: "codex", scenario: "brief", extraEnv: { TEST_AUTHOR_SESSION: id } });
+  assert.equal((await f.completed).code, 0, f.output());
+  const start = spawn(process.execPath, [CLI, "start", "codex", "--resume", "--claude", f.fake, "--codex", f.fake, "--grace", "0.15", "-y"], {
+    cwd: f.root, env: { ...f.env, TEST_SCENARIO: "brief", TEST_AUTHOR_SESSION: id, TEST_CODEX_VERSION_DELAY: "5000" }, stdio: "ignore",
+  });
+  const exited = new Promise((resolve) => start.once("close", resolve));
+  await until(() => existsSync(f.file("version.calls")), "pair start reads the Codex version");
+  start.kill("SIGINT");
+  await exited;
+  const again = startAgain(f, ["codex", "--resume"], { TEST_AUTHOR_SESSION: id });
+  assert.equal(again.status, 0, again.stderr);
+});
 
 test("a codex author resumes by ID, and pair stop can resume it again", { timeout: 15_000 }, async (t) => {
   const id = "01a18aac-6f8a-70d1-86ce-9728073a8693";
