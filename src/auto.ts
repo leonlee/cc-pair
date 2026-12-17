@@ -878,7 +878,7 @@ export type AuthorSession =
 /** Run after checkStart, which has checked the arguments' shape. A new Claude session gets an ID pair picks. */
 export function authorSession(author: Agent, args: string[]): AuthorSession {
   if (author === "codex") {
-    // Codex can't be given an ID for a new session; the author reports it with its first review request.
+    // Codex can't be given an ID for a new session; the author reports it with pair brief, or else its first review request.
     return args[0] === "resume" ? { kind: "resume", id: args[1], rest: args.slice(2) } : { kind: "unknown", why: "a new Codex conversation", rest: args };
   }
   const rest: string[] = [];
@@ -920,7 +920,7 @@ export function authorSession(author: Agent, args: string[]): AuthorSession {
 }
 
 export function describeSession(session: AuthorSession): string {
-  return session.kind === "unknown" ? `unknown until the author's first review request (${session.why})` : `${session.id} (${session.kind === "new" ? "new" : "resumed"})`;
+  return session.kind === "unknown" ? `unknown until the author reports it with pair brief or a review request (${session.why})` : `${session.id} (${session.kind === "new" ? "new" : "resumed"})`;
 }
 
 /** A shell word: bare when that's safe, else single-quoted. */

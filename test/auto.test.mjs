@@ -400,7 +400,7 @@ test("status reports requested reviewer overrides and labels inherited settings"
   await until(() => existsSync(f.file("author.pid")), "author started");
   const status = (await f.command(["status"])).stdout;
   assert.match(status, /reviewer for new threads: model opus · effort high/);
-  assert.match(status, /author session: unknown until the author's first review request \(a new Codex conversation\)/);
+  assert.match(status, /author session: unknown until the author reports it with pair brief or a review request \(a new Codex conversation\)/);
   assert.equal(f.state().reviewerModel, "opus");
   assert.equal(f.state().reviewerEffort, "high");
   await f.command(["stop"]);
@@ -1296,7 +1296,7 @@ test("pair doesn't name a --continue author's conversation", { timeout: 15_000 }
   await until(() => existsSync(f.file("author.args.json")), "author started");
   const args = JSON.parse(f.read("author.args.json"));
   assert.ok(args.includes("-c") && !args.includes("--session-id"));
-  assert.match((await f.command(["status"])).stdout, /author session: unknown until the author's first review request \(--continue: Claude's newest conversation in this worktree\)/);
+  assert.match((await f.command(["status"])).stdout, /author session: unknown until the author reports it with pair brief or a review request \(--continue: Claude's newest conversation in this worktree\)/);
   const stopped = (await f.command(["stop"])).stdout;
   assert.match(stopped, /last author session: unknown \(--continue/);
   assert.doesNotMatch(stopped, /restart it/);
