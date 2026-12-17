@@ -246,6 +246,13 @@ Codex is resumed by ID only, with `resume` as the first author argument. `--cont
 newest conversation in the worktree the session runs in, not where you typed the command.
 `--continue` and `--resume` cannot be combined.
 
+Codex 0.178.0 and later resume a conversation with the workspace roots it saved, and stop on an
+`--add-dir` they can't confirm among them. So for those versions pair doesn't pass `--add-dir` for the
+channel when it resumes a Codex author. A conversation pair started has the channel among its roots. A
+Codex conversation started outside pair doesn't, so its `pair send` fails with the sandbox setting to
+add. So does one started without `--serve-worktrees` and resumed with it, for its subagents'
+channels.
+
 Pair records the author's conversation ID for the worktree. It knows the ID at launch for a new
 Claude conversation (pair picks it) and for a resume by ID. Otherwise, for a new Codex conversation,
 `--continue`, `--fork-session`, or a resume by name or search term, the CLI picks the conversation
@@ -912,7 +919,8 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
   with the required setting named and stays on disk.
 - **Channel access.** In auto mode each agent may write only its own channel: a Claude author or
   reviewer through `--settings` (`sandbox.filesystem.allowWrite`), a Codex author or reviewer
-  through `--add-dir`. With `--serve-worktrees` the author's grant is pair's home, since its
+  through `--add-dir`, or, for a Codex 0.178.0 author it resumes, through the roots its conversation
+  saved when pair started it. With `--serve-worktrees` the author's grant is pair's home, since its
   subagents write their worktrees' channels there. A user-wide grant to all of pair's home, which
   manual mode needs, would widen this again; auto mode doesn't need it.
 - **Terminal output.** `pair wait`, `pair history` and `pair status` show agent-written control

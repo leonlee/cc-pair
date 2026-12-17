@@ -148,6 +148,8 @@ pair start claude --worktree feature/login --resume
 
 pair 会为每个 worktree 记录作者的对话 ID。`pair status` 和 `pair stop` 会显示这个 ID，以及一条在该 worktree 里续接它的重启命令。
 
+Codex 0.178.0 起，续接对话会沿用对话保存的工作区根目录，遇到无法在其中确认的 `--add-dir` 就直接退出。所以续接这些版本的 Codex 作者时，pair 不再传 `--add-dir`。pair 启动过的对话，根目录里本来就有它的通道；在 pair 之外开始的 Codex 对话没有，它的 `pair send` 会因沙箱失败，并提示要加的设置。
+
 带 CLI 的 `pair start claude --resume` 只续接对话，审查者等其他设置取自这次的命令行（没写就用默认值）。要连同记录下来的设置（包括 `pair reviewer` 保存的审查者设置）一起续接，就直接运行 `pair start`（引导式），或者用那条重启命令。
 
 ### 3.3. 控制与恢复

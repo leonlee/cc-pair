@@ -17,6 +17,10 @@
   to exit), so a failed launch or a talk-only run no longer hides it.
 - Every author exit now prints the last author session and its restart command, not only an
   unexpected one.
+- Resuming a Codex author works again with Codex 0.178.0, which stops with "Cannot confirm --add-dir
+  in the current workspace before resuming". With that version or later, pair doesn't pass
+  `--add-dir` when it resumes a Codex author. That Codex keeps the conversation's saved workspace
+  roots, which include the channel for any conversation pair started.
 
 ## 0.12.0 (2026-12-10)
 

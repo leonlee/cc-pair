@@ -62,6 +62,7 @@ import { promisify } from 'node:util';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 const exec = promisify(execFile);
+if (process.argv[2] === '--version') { console.log(process.env.TEST_CODEX_VERSION ?? 'codex-cli 0.177.4'); process.exit(0); }
 const root = process.env.TEST_ROOT;
 // Whole or absent: tests read a file as soon as it exists.
 const write = (name, value) => { const path = join(root, name), tmp = path + '.' + process.pid + '.tmp'; writeFileSync(tmp, String(value)); renameSync(tmp, path); };
@@ -1321,6 +1322,16 @@ test("pair ignores an author ID that isn't a UUID, and a stale one from pair sta
     assert.match((await f.command(["status"])).stdout, /author session: unknown until/, JSON.stringify(extraEnv));
     await f.command(["stop"]);
   }
+});
+
+test("a Codex 0.178 author resumes without --add-dir, which it would refuse, keeping the roots its conversation saved", { timeout: 15_000 }, async (t) => {
+  const id = "01a18aac-6f8a-70d1-86ce-9728073a8694";
+  const f = fixture(t, { author: "codex", scenario: "hold", authorArgs: ["resume", id], extraEnv: { TEST_CODEX_VERSION: "codex-cli 0.178.0" } });
+  await until(() => existsSync(f.file("author.args.json")), "author started");
+  const args = JSON.parse(f.read("author.args.json"));
+  assert.deepEqual(args.slice(0, 4), ["resume", id, "--cd", realpathSync(f.root)]);
+  assert.ok(!args.includes("--add-dir"), "Cannot confirm --add-dir in the current workspace before resuming");
+  await f.command(["stop"]);
 });
 
 test("a codex author resumes by ID, and pair stop can resume it again", { timeout: 15_000 }, async (t) => {

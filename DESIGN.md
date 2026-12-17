@@ -323,7 +323,10 @@ use; an agent racing it is the documented limit.
 
 Each auto-mode agent gets write access to its own channel only: Claude through `--settings`
 (`sandbox.filesystem.allowWrite`, which still applies under `--setting-sources user`), Codex through
-`--add-dir`. A serving author's grant is pair's home, where its subagents' channels are. A Claude
+`--add-dir`. A serving author's grant is pair's home, where its subagents' channels are. Codex 0.178.0
+keeps a resumed conversation's saved workspace roots and refuses an `--add-dir` it can't confirm
+there before resuming, so pair checks `codex --version` and leaves `--add-dir` out of a resumed Codex
+author's arguments for those versions: a conversation pair started has the channel among its roots. A Claude
 reviewer's `--allowedTools` names the run's wrapper path inside comma-joined rules, so pair start
 refuses a path with a comma or a parenthesis rather than let it end a rule early.
 
