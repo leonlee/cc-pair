@@ -352,11 +352,12 @@ pair stop
 pair start claude      # the task was Codex's
 ```
 
-`pair start` shows the last author that worked here, whether the checkout changed since it ended,
-and the open review threads, then asks before `Start? [Y/n]`:
+`pair start` shows the last author that worked here (not necessarily the last that ran: one that
+only read a handoff or talked didn't work), whether the checkout changed since it ended, and the open
+review threads, then asks before `Start? [Y/n]`:
 
 ```
-pair:   last author codex (session 0199…, launched 2026-12-17 10:02) · checkout unchanged since it ended
+pair:   last author that worked here: codex (session 0199…, launched 2026-12-17 10:02) · checkout unchanged since it ended
 pair:   open thread: codex-to-claude 2026-12-17T01-12-00-000Z-ab12cd (codex to respond to a review)
 Continue this task? [Y/n/r]
   Y: first ask codex for a handoff (one headless turn on its conversation, shown here), then continue

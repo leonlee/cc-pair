@@ -2565,7 +2565,7 @@ test("Codex to Claude: the handoff turn on Codex's conversation, shown with its 
   chmodSync(broken, 0o700);
   const failed = startAgain(f, ["claude", "--handoff", "turn"], { CLAUDE_PATH: broken });
   assert.equal(failed.status, 1, failed.stderr);
-  assert.match(failed.stderr, new RegExp(`pair: {3}last author codex \\(session ${codexId}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
+  assert.match(failed.stderr, new RegExp(`pair: {3}last author here: codex \\(session ${codexId}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
   assert.match(failed.stderr, new RegExp(`pair: asking codex \\(session ${codexId}\\) for a handoff: one headless turn on its conversation, which reads its whole context; Ctrl-C skips it\\npair: handoff from codex:\\n\\n## Goal\\nShip the parser\\n## Next\\nRun the parser tests\\n\\npair: handoff turn used tokens 12K in \\(75% cached\\), 300 out\\n`));
   assert.match(failed.stderr, /pair: the claude author couldn't start/);
   assert.deepEqual(JSON.parse(readFileSync(join(f.stateDir(), "handoff.json"), "utf8")).tokens, { input: 12000, cachedInput: 9000, output: 300 }, "the fork's running total less the source's");
@@ -2616,7 +2616,7 @@ test("worked follows the author that sent or changed the checkout; a run that di
   // Codex runs only pair brief: worked stays the Claude run.
   const idle = startAgain(f, ["codex"], { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-444455556668" });
   assert.equal(idle.status, 0, idle.stderr);
-  assert.match(idle.stderr, new RegExp(`pair: {3}last author claude \\(session ${first.session}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
+  assert.match(idle.stderr, new RegExp(`pair: {3}last author that worked here: claude \\(session ${first.session}, launched [^)]+\\) · checkout unchanged since it ended\\n`));
   assert.match(idle.stderr, /pair: not continuing the last author's task; pass --handoff turn or --handoff records to continue it\n/);
   assert.match(f.read("brief.out"), /\n\nWait for the user's task\.\n$/, "not continuing: the author waits");
   const second = authorRecord(f);
@@ -2626,7 +2626,7 @@ test("worked follows the author that sent or changed the checkout; a run that di
   writeFileSync(join(f.root, "later-edit.txt"), "x");
   const next = startAgain(f, ["claude", "--handoff", "records"]);
   assert.equal(next.status, 0, next.stderr);
-  assert.match(next.stderr, new RegExp(`pair: {3}last author claude \\(session ${first.session}[^)]*\\) · checkout changed since it ended\\npair: {3}later run: codex \\(session 0199aaaa-1111-7222-8333-444455556668, launched [^)]+\\), not known to have worked\\n`));
+  assert.match(next.stderr, new RegExp(`pair: {3}last author that worked here: claude \\(session ${first.session}[^)]*\\) · checkout changed since it ended\\npair: {3}later run: codex \\(session 0199aaaa-1111-7222-8333-444455556668, launched [^)]+\\), with no work pair saw\\n`));
   assert.match(f.read("brief.out"), /A later run, codex \(session 0199aaaa-1111-7222-8333-444455556668\), may have done more: its transcript is at /);
   assert.equal(handoffCalls(f).length, 0, "records only: no turn");
   // That Claude run edits the checkout and exits without a send: it worked.
@@ -2722,6 +2722,6 @@ test("resuming a conversation that already continued the last author's task asks
   // A new Codex conversation knows nothing yet.
   const fresh = startAgain(f, ["codex"], { TEST_AUTHOR_SESSION: "0199aaaa-1111-7222-8333-44445555666e" });
   assert.equal(fresh.status, 0, fresh.stderr);
-  assert.match(fresh.stderr, new RegExp(`pair: {3}last author claude \\(session ${source.session}[^]*pair: not continuing the last author's task`));
+  assert.match(fresh.stderr, new RegExp(`pair: {3}last author that worked here: claude \\(session ${source.session}[^]*pair: not continuing the last author's task`));
   assert.equal(authorRecord(f).continued, undefined);
 });

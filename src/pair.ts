@@ -3733,8 +3733,8 @@ async function main(argv: string[]): Promise<number> {
             const { source, later } = found;
             const conversationOf = source.session ? `session ${source.session}${when(source.launchedAt)}` : `conversation unknown: ${source.note ?? "never reported"}`;
             return [
-              `pair:   last author ${who(source.name, source.cli)} (${conversationOf}) · ${checkoutSince(source.end, fingerprint(target!), "it ended")}${source.session && !source.transcript ? " · transcript not found" : ""}`,
-              ...(later ? [`pair:   later run: ${who(later.name, later.cli)} (session ${later.session}${when(later.launchedAt)}), not known to have worked`] : []),
+              `pair:   last author ${found.worked ? "that worked here" : "here"}: ${who(source.name, source.cli)} (${conversationOf}) · ${checkoutSince(source.end, fingerprint(target!), "it ended")}${source.session && !source.transcript ? " · transcript not found" : ""}`,
+              ...(later ? [`pair:   later run: ${who(later.name, later.cli)} (session ${later.session}${when(later.launchedAt)}), with no work pair saw`] : []),
               ...openThreads(channelDir(target!)).map((open) => `pair:   open thread: ${describeOpenThread(open)}`),
             ];
           })() : [];

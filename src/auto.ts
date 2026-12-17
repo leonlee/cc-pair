@@ -1023,6 +1023,8 @@ export interface HandoffRun {
 
 export interface HandoffSource {
   source: HandoffRun;
+  /** Whether the source is the run that last worked, or, when none has, the latest run pair knows. */
+  worked: boolean;
   /** The latest run with a transcript, when it isn't the source: it may have done work pair couldn't see. */
   later?: HandoffRun;
 }
@@ -1053,7 +1055,7 @@ function sourceOf(record: AuthorRecord | undefined, root: string, incoming: Auth
     return undefined;
   }
   const later = latest && latest.session !== source.session && latest.session !== resumed && hasTranscript(latest) ? handoffRun(latest, root) : undefined;
-  return { source, ...(later ? { later } : {}) };
+  return { source, worked: worked !== undefined, ...(later ? { later } : {}) };
 }
 
 export function handoffSource(stateDir: string, root: string, incoming: AuthorSession): HandoffSource | undefined {
