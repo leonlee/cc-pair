@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+- Changing the author: when another author worked last in a worktree, `pair start` shows it, whether
+  the checkout changed since it ended, and the open threads, and asks `Continue this task? [Y/n/r]`.
+  `Y` first asks that conversation for a handoff note in one headless turn that changes neither it nor
+  the checkout (Claude with no tools and nothing saved, Codex as a read-only fork that isn't saved),
+  shown in the terminal with the tokens it used; Ctrl-C skips it, and a failure isn't retried. `r`
+  continues from pair's records: the transcript, the checkout and the threads. `--handoff turn|records`
+  answers the question without a terminal. The new author gets the note, the transcript's path and
+  what to do with each open thread; an open thread in its own lane is the one it continues.
+- `pair brief`: each launch message now tells the author to run it first. It reports the author's
+  conversation, so pair knows a new Codex conversation before its first review request, and prints
+  this launch's instructions.
+- `author.json` records which run last worked (a managed send, or a checkout that changed from launch
+  to exit), so a failed launch or a talk-only run no longer hides it.
+- Every author exit now prints the last author session and its restart command, not only an
+  unexpected one.
+- Resuming a Codex author works again with Codex 0.178.0, which stops with "Cannot confirm --add-dir
+  in the current workspace before resuming". With that version or later, pair doesn't pass
+  `--add-dir` when it resumes a Codex author. That Codex keeps the conversation's saved workspace
+  roots, which include the channel for any conversation pair started.
+
 ## 0.12.0 (2026-12-10)
 
 - `pair test <command>` runs a check, such as a build or tests, and records its exit status with a

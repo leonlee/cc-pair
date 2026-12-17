@@ -126,7 +126,16 @@ export interface AutoOptions {
   stateDirOf(channel: string): string;
   /** The refusal when manual Codex sessions are registered in the channel, naming how to clear them. */
   registered(channel: string): string | undefined;
+  /** The checkout digest pair test records, for author.json's start and end fingerprints. */
+  fingerprint(root: string): Digest;
+  /** The channel's open threads, in every lane, for a continuing author. */
+  openThreads(): OpenThread[];
+  /** What pair start confirmed about continuing an earlier author's task, and the source it showed. */
+  handoff?: { mode: "turn" | "records"; key: string };
 }
+
+/** A thread awaiting a review or a response, in any lane of the channel. */
+export interface OpenThread { author: string; reviewer: string; thread: string; awaiting: "review" | "response" }
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -522,6 +531,21 @@ function tokenTotal(entry: unknown): RoundTokens | undefined {
   return typeof input === "number" && typeof cachedInput === "number" && typeof output === "number" ? { input, cachedInput, output } : undefined;
 }
 
+/** A Codex conversation's last running total, which a fork of it goes on counting from. */
+function codexTotal(file: string): RoundTokens | undefined {
+  try {
+    const lines = readFileSync(file, "utf8").split("\n");
+    for (let index = lines.length - 1; index >= 0; index--) {
+      if (!lines[index]!.includes('"token_count"')) { continue; }
+      try {
+        const total = tokenTotal(JSON.parse(lines[index]!));
+        if (total) { return total; }
+      } catch { /* a line still being written */ }
+    }
+  } catch { /* unreadable: the turn's usage shows as reported */ }
+  return undefined;
+}
+
 /**
  * The tokens a reviewer round used since `since` (its launch), from its CLI's session file. Undefined when
  * the round never reached the model or the file can't tell. Like ranSettings, this reads the CLIs'
@@ -854,7 +878,7 @@ export type AuthorSession =
 /** Run after checkStart, which has checked the arguments' shape. A new Claude session gets an ID pair picks. */
 export function authorSession(author: Agent, args: string[]): AuthorSession {
   if (author === "codex") {
-    // Codex can't be given an ID for a new session; the author reports it with its first review request.
+    // Codex can't be given an ID for a new session; the author reports it with pair brief, or else its first review request.
     return args[0] === "resume" ? { kind: "resume", id: args[1], rest: args.slice(2) } : { kind: "unknown", why: "a new Codex conversation", rest: args };
   }
   const rest: string[] = [];
@@ -896,13 +920,16 @@ export function authorSession(author: Agent, args: string[]): AuthorSession {
 }
 
 export function describeSession(session: AuthorSession): string {
-  return session.kind === "unknown" ? `unknown until the author's first review request (${session.why})` : `${session.id} (${session.kind === "new" ? "new" : "resumed"})`;
+  return session.kind === "unknown" ? `unknown until the author reports it with pair brief or a review request (${session.why})` : `${session.id} (${session.kind === "new" ? "new" : "resumed"})`;
 }
 
 /** A shell word: bare when that's safe, else single-quoted. */
 export function shellWord(text: string): string {
   return /^[\w@%+=:,./-]+$/.test(text) ? text : quote(text);
 }
+
+/** A checkout digest, as pair test records it (HEAD and Git-visible files), or why there is none. */
+export type Digest = { kind: "ok"; digest: string } | { kind: "unavailable"; reason: string };
 
 /** Last-known recovery data for this worktree's author. It survives pair stop; nothing checks the conversation still exists. */
 interface AuthorRecord {
@@ -915,6 +942,28 @@ interface AuthorRecord {
   restart: string | null;
   /** pair start's arguments for the same pairing and settings, without the conversation; older records lack it. */
   start?: string[];
+  /** From 0.13: the author's name, its run, when the run launched it, and the checkout at launch and at its exit. */
+  name?: string;
+  run?: string;
+  launchedAt?: string;
+  startFingerprint?: Digest;
+  endFingerprint?: Digest;
+  /** The latest run that worked (sent a review request or response, or changed the checkout), and the latest earlier run with a transcript. */
+  worked?: AuthorRecord;
+  recent?: AuthorRecord;
+  /** Top level only: the source whose task pair handed over, and the conversations pair brief gave it to. */
+  delivered?: Delivered;
+}
+
+/** Resuming one of these conversations asks nothing while the source with this key is the last author's. */
+interface Delivered { key: string; sessions: string[] }
+
+function isDelivered(value: unknown): value is Delivered {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const { key, sessions } = value as Record<string, unknown>;
+  return typeof key === "string" && Array.isArray(sessions) && sessions.every((each) => typeof each === "string" && UUID.test(each));
 }
 
 function writeAuthorRecord(stateDir: string, record: AuthorRecord): void {
@@ -924,21 +973,274 @@ function writeAuthorRecord(stateDir: string, record: AuthorRecord): void {
   renameSync(tmp, path);
 }
 
-function readAuthorRecord(stateDir: string, root: string): AuthorRecord | undefined {
-  let record: unknown;
-  try { record = JSON.parse(readFileSync(join(stateDir, "author.json"), "utf8")); }
-  catch { return undefined; } // missing or unreadable: there is nothing to recover from
-  if (typeof record !== "object" || record === null) {
+const isDigest = (value: unknown): value is Digest => typeof value === "object" && value !== null
+  && (((value as Digest).kind === "ok" && typeof (value as { digest?: unknown }).digest === "string")
+    || ((value as Digest).kind === "unavailable" && typeof (value as { reason?: unknown }).reason === "string"));
+
+/** A record of root's author, or undefined. A nested copy (worked, recent) that isn't valid is dropped, not the record. */
+function validRecord(value: unknown, root: string, nested = false): AuthorRecord | undefined {
+  if (typeof value !== "object" || value === null) {
     return undefined;
   }
-  const { backend, worktree, session, learned, note, at, restart, start } = record as Record<string, unknown>;
+  const { backend, worktree, session, learned, note, at, restart, start, name, run, launchedAt, startFingerprint, endFingerprint } = value as Record<string, unknown>;
   const valid = (backend === "claude" || backend === "codex") && worktree === root && typeof at === "string"
     && (session === null || (typeof session === "string" && UUID.test(session)))
     && (learned === null || learned === "generated" || learned === "resume-arg" || learned === "author-env")
     && (note === null || typeof note === "string") && (restart === null || typeof restart === "string")
-    && (start === undefined || (Array.isArray(start) && start.every((arg) => typeof arg === "string")));
-  return valid ? record as AuthorRecord : undefined;
+    && (start === undefined || (Array.isArray(start) && start.every((arg) => typeof arg === "string")))
+    && (name === undefined || typeof name === "string") && (run === undefined || typeof run === "string")
+    && (launchedAt === undefined || typeof launchedAt === "string")
+    && (startFingerprint === undefined || isDigest(startFingerprint)) && (endFingerprint === undefined || isDigest(endFingerprint));
+  if (!valid) {
+    return undefined;
+  }
+  const record = { ...value } as AuthorRecord;
+  delete record.worked;
+  delete record.recent;
+  delete record.delivered;
+  if (!nested) {
+    const { worked, recent, delivered } = value as Record<string, unknown>;
+    const copy = (each: unknown) => validRecord(each, root, true);
+    if (copy(worked)) { record.worked = copy(worked); }
+    if (copy(recent)) { record.recent = copy(recent); }
+    if (isDelivered(delivered)) { record.delivered = delivered; }
+  }
+  return record;
 }
+
+function readAuthorRecord(stateDir: string, root: string): AuthorRecord | undefined {
+  try { return validRecord(JSON.parse(readFileSync(join(stateDir, "author.json"), "utf8")), root); }
+  catch { return undefined; } // missing or unreadable: there is nothing to recover from
+}
+
+/** A conversation's transcript, which pair reads only to find it: Claude's for root, or Codex's. */
+export function transcriptPath(cli: Agent, session: string, root: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+  try { return cli === "codex" ? codexSessionFile(session, env) : claudeSessionFile(session, root, env); }
+  catch { return undefined; } // no sessions directory, or one pair can't read
+}
+
+/** A run pair can hand a task from: who it was, its conversation and transcript, and the checkout when it ended. */
+export interface HandoffRun {
+  cli: Agent;
+  name: string;
+  session: string | null;
+  /** Why the conversation ID is unknown, when it is. */
+  note: string | null;
+  /** Identifies the run, for the re-check under the socket and for reusing a saved handoff. */
+  key: string;
+  launchedAt?: string;
+  end?: Digest;
+  transcript?: string;
+}
+
+export interface HandoffSource {
+  source: HandoffRun;
+  /** Whether the source is the run that last worked, or, when none has, the latest run pair knows. */
+  worked: boolean;
+  /** The latest run with a transcript, when it isn't the source: it may have done work pair couldn't see. */
+  later?: HandoffRun;
+}
+
+function handoffRun(record: AuthorRecord, root: string): HandoffRun {
+  const transcript = record.session ? transcriptPath(record.backend, record.session, root) : undefined;
+  return {
+    cli: record.backend, name: record.name ?? record.backend, session: record.session, note: record.note,
+    key: `${record.run ?? record.at}/${record.session ?? "unknown"}`,
+    ...(record.launchedAt ? { launchedAt: record.launchedAt } : {}),
+    ...(record.endFingerprint ? { end: record.endFingerprint } : {}),
+    ...(transcript ? { transcript } : {}),
+  };
+}
+
+/** The run an incoming author would continue from (spec: docs/specs/author-handoff.md §3), or undefined when there is none or it is the incoming conversation itself. */
+function sourceOf(record: AuthorRecord | undefined, root: string, incoming: AuthorSession): HandoffSource | undefined {
+  if (!record) {
+    return undefined;
+  }
+  const hasTranscript = (each: AuthorRecord) => Boolean(each.session && transcriptPath(each.backend, each.session, root));
+  const worked = record.run === undefined ? record : record.worked; // a record from before 0.13 counts as its own
+  const latest = hasTranscript(record) ? record : record.recent;
+  const sourceRecord = worked ?? latest ?? record;
+  const source = handoffRun(sourceRecord, root);
+  const resumed = incoming.kind === "resume" ? incoming.id : undefined;
+  // Resuming the source, or a conversation that already got its task from pair brief, hands nothing over.
+  if (resumed !== undefined && (resumed === source.session || (record.delivered?.key === source.key && record.delivered.sessions.includes(resumed)))) {
+    return undefined;
+  }
+  // Only a run launched after the source: the latest with a transcript can be older, when the latest run has none.
+  const launched = (each: AuthorRecord) => Date.parse(each.launchedAt ?? each.at);
+  const later = latest && latest.session !== source.session && latest.session !== resumed && hasTranscript(latest) && launched(latest) > launched(sourceRecord)
+    ? handoffRun(latest, root) : undefined;
+  return { source, worked: worked !== undefined, ...(later ? { later } : {}) };
+}
+
+export function handoffSource(stateDir: string, root: string, incoming: AuthorSession): HandoffSource | undefined {
+  return sourceOf(readAuthorRecord(stateDir, root), root, incoming);
+}
+
+/** A handoff note pair saved at a switch, reused by a later start from the same source run. */
+export interface SavedHandoff { key: string; cli: Agent; at: string; fingerprint: Digest; tokens?: RoundTokens; note: string }
+
+export function savedHandoff(stateDir: string, source: HandoffRun): SavedHandoff | undefined {
+  try {
+    const saved = JSON.parse(readFileSync(join(stateDir, "handoff.json"), "utf8")) as SavedHandoff;
+    return saved.key === source.key && typeof saved.note === "string" && saved.note.trim() !== "" && typeof saved.at === "string" && isDigest(saved.fingerprint) ? saved : undefined;
+  } catch { return undefined; } // none, or unreadable: ask again
+}
+
+/** How the checkout compares with a digest taken at `event`, such as "it ended". */
+export function checkoutSince(then: Digest | undefined, now: Digest, event: string): string {
+  if (!then) { return `checkout when ${event} not recorded`; }
+  if (then.kind !== "ok") { return `checkout can't be compared with when ${event} (${then.reason})`; }
+  if (now.kind !== "ok") { return `checkout can't be compared with when ${event} (${now.reason})`; }
+  return then.digest === now.digest ? `checkout unchanged since ${event}` : `checkout changed since ${event}`;
+}
+
+/** An open thread, as pair start's summary and the handoff prompt name it. */
+export function describeOpenThread({ author, reviewer, thread, awaiting }: OpenThread): string {
+  return `${author}-to-${reviewer} ${thread} (${awaiting === "review" ? `awaiting ${reviewer}'s review` : `${author} to respond to a review`})`;
+}
+
+/** An open thread, as the incoming author should treat it: its own lane's thread blocks a new request, so it continues it. */
+function threadForAuthor(open: OpenThread, authorName: string, reviewerName: string): string {
+  if (open.author !== authorName || open.reviewer !== reviewerName) {
+    return `${describeOpenThread(open)}: for reference; cite it in your own review request`;
+  }
+  return `${open.author}-to-${open.reviewer} ${open.thread}: yours, and a new request waits until it closes; ${open.awaiting === "response"
+    ? 'answer its last review with "$PAIR_BIN" send response'
+    : `it still awaits a review: retry it with "$PAIR_BIN" wait --as ${authorName}`}`;
+}
+
+/** What the incoming author reads first when it continues another author's task (spec §6). */
+function continueText(found: HandoffSource, note: SavedHandoff | undefined, now: Digest, threads: OpenThread[], authorName: string, reviewerName: string): string {
+  const { source, later } = found;
+  const parts = [`Continue the task that ${who(source.name, source.cli)}${source.session ? ` (session ${source.session})` : ""} was working on in this worktree.`];
+  if (note) {
+    parts.push(`It wrote this handoff at ${note.at} (${checkoutSince(note.fingerprint, now, "then")}); it is that conversation's own account:\n\n${note.note.trim()}\n\n`);
+  }
+  parts.push(source.transcript
+    ? `Its transcript is at ${source.transcript} (${checkoutSince(source.end, now, "it ended")}): read the end of it for the task, the progress and the next step${note ? " where the handoff leaves them out" : ""}.`
+    : `${source.session ? "Its transcript wasn't found" : "Its conversation ID is unknown"}: rely on the checkout and the threads.`);
+  if (later) {
+    parts.push(`A later run, ${who(later.name, later.cli)} (session ${later.session}), may have done more: its transcript is at ${later.transcript}.`);
+  }
+  parts.push(threads.length
+    ? `Open threads: ${threads.map((open) => threadForAuthor(open, authorName, reviewerName)).join("; ")}. Read each with "$PAIR_BIN" history <id>, and see "$PAIR_BIN" status.`
+    : `No review thread is open; "$PAIR_BIN" history lists the finished ones.`);
+  parts.push("Check all of it against the checkout (git status, git log, git diff). Then tell the user the goal, the current state and the next action, and continue. If the goal is unclear, or what you read and the checkout disagree in a way you can't resolve, ask the user before editing.");
+  return parts.join(" ");
+}
+
+/** What a handoff turn's JSON stream said: the note, the tokens it used, and any error it reported. */
+export function handoffOutcome(cli: Agent, stdout: string): { note?: string; tokens?: RoundTokens; error?: string } {
+  let note: string | undefined;
+  let tokens: RoundTokens | undefined;
+  const errors: string[] = [];
+  const messages = new Map<string, RoundTokens>(); // Claude: each model call once, for a turn cut off before its result
+  const count = (usage: unknown, key: string): number => { const value = valueAt(usage, key); return typeof value === "number" ? value : 0; };
+  for (const line of stdout.split("\n")) {
+    let event: unknown;
+    try { event = JSON.parse(line); } catch { continue; } // the CLIs print diagnostics too
+    const reported = reviewerError(event);
+    if (reported) { errors.push(reported); }
+    const type = stringAt(event, "type");
+    if (cli === "claude") {
+      const usage = type === "result" ? valueAt(event, "usage") : type === "assistant" ? valueAt(event, "message", "usage") : undefined;
+      const measured = usage === undefined ? undefined : {
+        input: count(usage, "input_tokens") + count(usage, "cache_creation_input_tokens") + count(usage, "cache_read_input_tokens"),
+        cachedInput: count(usage, "cache_read_input_tokens"), output: count(usage, "output_tokens"),
+      };
+      if (type === "result") {
+        if (measured) { tokens = measured; }
+        if (valueAt(event, "is_error") !== true) { note = stringAt(event, "result"); }
+      } else if (measured && stringAt(event, "message", "id")) {
+        messages.set(stringAt(event, "message", "id")!, measured);
+      }
+    } else if (type === "item.completed" && stringAt(event, "item", "type") === "agent_message") {
+      note = stringAt(event, "item", "text");
+    } else if (type === "turn.completed") {
+      const usage = valueAt(event, "usage");
+      tokens = { input: count(usage, "input_tokens"), cachedInput: count(usage, "cached_input_tokens"), output: count(usage, "output_tokens") };
+    }
+  }
+  if (!tokens && messages.size) {
+    tokens = [...messages.values()].reduce((sum, each) => ({ input: sum.input + each.input, cachedInput: sum.cachedInput + each.cachedInput, output: sum.output + each.output }));
+  }
+  return { ...(note?.trim() ? { note } : {}), ...(tokens ? { tokens } : {}), ...(errors.length ? { error: errors.join("; ") } : {}) };
+}
+
+/**
+ * Runs one headless handoff turn in the foreground, stopped by `stop` or at the time limit; the CLI's output is
+ * collected, not shown. Like a reviewer, it runs in its own process group, so a hook's helper that outlives the CLI
+ * is stopped with it, and its pipes are read for at most a second after the group is killed.
+ */
+function runHandoffTurn(executable: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, timeoutMs: number, graceMs: number, onStop: (stop: (reason: string) => void) => void): Promise<{ code: number | null; signal: string | null; reason?: string; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(executable, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let reason: string | undefined;
+    let exit: { code: number | null; signal: string | null } = { code: null, signal: null };
+    let hard: NodeJS.Timeout | undefined;
+    let drain: NodeJS.Timeout | undefined;
+    let settled = false;
+    child.stdout.on("data", (chunk: Buffer) => { if (stdout.length < 16 * 1024 * 1024) { stdout += chunk.toString("utf8"); } });
+    child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-8192); });
+    /** Signals the group; true while any of it is left. */
+    const group = (name: NodeJS.Signals | 0): boolean => {
+      if (!child.pid) { return false; }
+      try { process.kill(-child.pid, name); return true; }
+      catch (error) { return !hasCode(error, "ESRCH"); }
+    };
+    const finish = () => {
+      if (settled) { return; }
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(hard);
+      clearTimeout(drain);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ ...exit, ...(reason ? { reason } : {}), stdout, stderr });
+    };
+    const stop = (why?: string) => {
+      if (why) { reason ??= why; }
+      if (hard) { return; }
+      group("SIGTERM");
+      hard = setTimeout(() => {
+        group("SIGKILL");
+        drain = setTimeout(finish, 1000); // a process that left the group may still hold the pipes
+      }, graceMs);
+    };
+    onStop(stop);
+    const timer = setTimeout(() => stop(`timed out after ${timeoutMs / 1000}s`), timeoutMs);
+    child.once("error", (error) => { reason ??= error.message; finish(); });
+    child.once("exit", (code, signal) => {
+      exit = { code, signal };
+      if (group(0)) {
+        stop(); // a finished CLI may leave a hook's helper behind
+      } else {
+        drain ??= setTimeout(finish, 1000); // one that left the group may still hold the pipes; the CLI's result stands
+      }
+    });
+    child.once("close", () => { if (!group(0)) { finish(); } });
+  });
+}
+
+/**
+ * Whether this Codex resumes a conversation with the workspace roots it saved (0.178.0 and later), and refuses an
+ * --add-dir it can't confirm among them before resuming. False unless `codex --version` succeeds with a codex-cli line.
+ */
+function keepsSavedRoots(codex: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile(codex, ["--version"], { encoding: "utf8", timeout: 10_000 }, (error, stdout) => {
+      const version = error ? null : /^codex-cli (\d+)\.(\d+)\.\d+/m.exec(stdout);
+      resolve(version !== null && (Number(version[1]) > 0 || Number(version[2]) >= 178));
+    });
+  });
+}
+
+/** One headless handoff turn's limit: a note, not a task. */
+export const HANDOFF_TURN_MS = 300_000;
 
 /** pair start --resume: the author arguments that resume the conversation last recorded for root. */
 export function withRecordedSession(author: Agent, args: string[], stateDir: string, root: string): { args: string[]; id: string; at: string; start?: string[] } {
@@ -1027,6 +1329,10 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   const reviewer = options.reviewerCli;
   const paths: Partial<Record<Agent, string>> = {};
   for (const cli of new Set([options.author, reviewer])) paths[cli] = executable(cli, options[cli]);
+  // Before the socket, any state and the guardian, so a Ctrl-C while it waits leaves nothing behind: Codex 0.178.0
+  // keeps a resumed conversation's saved roots, the channel among them when pair started it, and stops on an
+  // --add-dir it can't confirm there.
+  const savedRoots = options.author === "codex" && options.session.kind === "resume" && await keepsSavedRoots(paths.codex!);
   const { authorName, reviewerName } = options;
   const run = randomUUID();
   const path = autoSocketPath(options.stateDir, true);
@@ -1455,7 +1761,20 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   const { session } = options;
   let authorId = session.kind === "unknown" ? undefined : session.id;
   let learned: AuthorRecord["learned"] = session.kind === "new" ? "generated" : session.kind === "resume" ? "resume-arg" : null;
+  let launchedAt = new Date().toISOString(); // set again as the author launches
+  let recording = false; // this run's record replaces the last one only once its author launches (spec §2)
+  let startFingerprint: Digest | undefined; // taken as the author launches, after any handoff turn
+  let endFingerprint: Digest | undefined; // at the author's exit
+  let worked = false; // a managed send from this run, or a checkout changed from launch to exit
+  // From the record this run replaces: the run that last worked, and the latest one with a transcript (spec §2).
+  let carried: Pick<AuthorRecord, "worked" | "recent"> = {};
+  let delivered: Delivered | undefined; // carried from run to run, so idle launches don't lose it
+  const digest = (): Digest => {
+    try { return options.fingerprint(options.root); }
+    catch (error) { return { kind: "unavailable", reason: errorMessage(error) }; }
+  };
   const recordAuthor = (report: (problem: string) => void) => {
+    if (!recording) { return; } // a start stopped before its author launched keeps the last author's record
     const selector = (id: string) => options.author === "claude" ? [...session.rest, "--resume", id] : ["resume", id, ...session.rest];
     let restart = [...options.restartOptions]; // pair reviewer may have changed these since
     const timeout = restart.indexOf("--timeout");
@@ -1469,14 +1788,101 @@ export async function startAuto(options: AutoOptions): Promise<number> {
       ...(defaults.model === undefined ? [] : ["--reviewer-model", defaults.model]),
       ...(defaults.effort === undefined ? [] : ["--reviewer-effort", defaults.effort]),
     ];
+    const record: AuthorRecord = {
+      backend: options.author, worktree: options.root, session: authorId ?? null, learned,
+      note: session.kind === "unknown" ? session.why : null, at: new Date().toISOString(),
+      restart: authorId ? `cd ${shellWord(options.root)} && pair start ${[...start, "--", ...selector(authorId)].map(shellWord).join(" ")}` : null,
+      start, name: authorName, run, launchedAt,
+      ...(startFingerprint ? { startFingerprint } : {}),
+      ...(endFingerprint ? { endFingerprint } : {}),
+    };
+    const lastWorked = worked ? record : carried.worked;
     try {
-      writeAuthorRecord(options.stateDir, {
-        backend: options.author, worktree: options.root, session: authorId ?? null, learned,
-        note: session.kind === "unknown" ? session.why : null, at: new Date().toISOString(),
-        restart: authorId ? `cd ${shellWord(options.root)} && pair start ${[...start, "--", ...selector(authorId)].map(shellWord).join(" ")}` : null,
-        start,
-      });
+      writeAuthorRecord(options.stateDir, { ...record, ...(lastWorked ? { worked: lastWorked } : {}), ...(carried.recent ? { recent: carried.recent } : {}), ...(delivered ? { delivered } : {}) });
     } catch (error) { report(`couldn't save the author's session for pair stop to report: ${errorMessage(error)}`); }
+  };
+  const markWorked = (requestedRun: unknown) => {
+    if (requestedRun !== run || worked) { return; }
+    worked = true;
+    recordAuthor((problem) => log(`pair: ${problem}\n`));
+  };
+  const briefFile = join(runDir, "brief.md"); // what pair brief prints, written before the author launches; a file, so no socket limit applies
+  let stopTurn: ((reason: string) => void) | undefined; // a running handoff turn
+  let turnDone: Promise<unknown> | undefined; // settles once that turn's process group is gone
+  // The handoff turn (spec §5): announced, skippable, shown, its tokens reported, and never retried.
+  const askForHandoff = async (from: HandoffRun): Promise<SavedHandoff | undefined> => {
+    const name = who(from.name, from.cli);
+    const records = (why: string): undefined => { console.error(`pair: no handoff (${why}); continuing from pair's records`); return undefined; };
+    const reused = savedHandoff(options.stateDir, from);
+    if (reused) {
+      console.error(`pair: using the handoff ${name} wrote at ${reused.at}; no new turn`);
+      return reused;
+    }
+    if (!from.session || !from.transcript) { return records(from.session ? "its transcript wasn't found" : "its conversation ID is unknown"); }
+    let cli: string;
+    try { cli = paths[from.cli] ?? executable(from.cli, options[from.cli]); }
+    catch (error) { return records(errorMessage(error)); }
+    const fingerprint = digest(); // with the facts the note is written from
+    // A Codex fork reports its conversation's running total, the source's included: the turn is what it adds.
+    const base = from.cli === "codex" ? codexTotal(from.transcript) : undefined;
+    const git = (args: string[]): string | undefined => { try { return gitIn(options.root, args); } catch { return undefined; } };
+    const status = git(["status", "--short"]);
+    const lines = status === undefined ? ["(git status failed)"] : status ? status.split("\n") : ["(clean)"];
+    const threads = options.openThreads();
+    const facts = [
+      `HEAD: ${git(["log", "-1", "--format=%h %s"]) ?? "none (no commit yet, or not a git repository)"}`,
+      "git status --short:", ...lines.slice(0, 50).map((line) => `    ${line}`), ...(lines.length > 50 ? [`    (${lines.length - 50} more)`] : []),
+      `Open review threads: ${threads.length ? threads.map(describeOpenThread).join("; ") : "none"}`,
+    ].join("\n");
+    const prompt = `pair is handing the task you were working on in this worktree to a new author, ${who(authorName, options.author)} (${options.author === "claude" ? "Claude Code" : "Codex"}), which will read your note and your transcript. Write the handoff note now, in Markdown, from this conversation. Don't change anything, and don't use tools: answer from what you already know.\n\nThe checkout now:\n${facts}\n\nCover: the goal and its acceptance criteria; decisions made and why; what is done and what isn't, with paths; checks run with their results, and checks left; open review threads and their unresolved items; operations in flight that the new author should verify before repeating them; the next concrete action. Reply with the note only.`;
+    const args = from.cli === "claude"
+      ? ["-p", "--resume", from.session, "--no-session-persistence", "--tools", "", "--output-format", "stream-json", "--verbose", "--", prompt]
+      // A fork: Codex doesn't apply --ephemeral to a resumed conversation.
+      : ["--sandbox", "read-only", "exec", "--skip-git-repo-check", "fork", from.session, "--ephemeral", "--json", prompt];
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.CODEX_THREAD_ID;
+    delete env.CLAUDECODE;
+    delete env.CLAUDE_CODE_SESSION_ID;
+    console.error(`pair: asking ${name} (session ${from.session}) for a handoff: one headless turn on its conversation, which reads its whole context; Ctrl-C skips it`);
+    const skip = () => stopTurn?.("skipped");
+    const abort = () => { stopTurn?.("pair start was stopped"); signal(); };
+    process.on("SIGINT", skip);
+    for (const name of ["SIGTERM", "SIGHUP"] as const) { process.on(name, abort); }
+    let ran: Awaited<ReturnType<typeof runHandoffTurn>>;
+    try {
+      const turn = runHandoffTurn(cli, args, options.root, env, HANDOFF_TURN_MS, options.graceMs, (stop) => { stopTurn = stop; });
+      turnDone = turn;
+      ran = await turn;
+    } finally {
+      stopTurn = undefined;
+      turnDone = undefined;
+      process.removeListener("SIGINT", skip);
+      for (const name of ["SIGTERM", "SIGHUP"] as const) { process.removeListener(name, abort); }
+    }
+    const outcome = handoffOutcome(from.cli, ran.stdout);
+    const reported = outcome.tokens;
+    const tokens = reported && base && reported.input >= base.input && reported.cachedInput >= base.cachedInput && reported.output >= base.output
+      ? { input: reported.input - base.input, cachedInput: reported.cachedInput - base.cachedInput, output: reported.output - base.output }
+      : reported; // a total that started from zero is the turn's own
+    // Every attempted turn reports its usage, finished or not.
+    const usage = tokens ? `pair: handoff turn used ${describeTokens(tokens)}` : "pair: handoff turn usage unknown (the CLI reported none)";
+    const stderr = ran.stderr.trim().split("\n").at(-1);
+    const failed = ran.reason ?? (ran.code !== 0 ? outcome.error ?? `${from.cli} exited ${ran.code ?? ran.signal}${stderr ? `: ${stderr}` : ""}` : outcome.note ? undefined : "the note was empty");
+    if (failed) {
+      console.error(usage);
+      return records(excerpt(failed));
+    }
+    const note = outcome.note!;
+    // The model's text, shown with control characters removed, newlines kept.
+    console.error(`pair: handoff from ${name}:\n\n${note.trim().replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "")}\n`);
+    console.error(usage);
+    const saved: SavedHandoff = { key: from.key, cli: from.cli, at: new Date().toISOString(), fingerprint, ...(tokens ? { tokens } : {}), note };
+    try {
+      const file = join(options.stateDir, "handoff.json");
+      writeFileSync(`${file}.${process.pid}.tmp`, `${JSON.stringify(saved)}\n`, { mode: 0o600 });
+      renameSync(`${file}.${process.pid}.tmp`, file);
+    } catch (error) { console.error(`pair: warning: couldn't save the handoff for a later start: ${errorMessage(error)}`); }
+    return saved;
   };
   // The author's pair send reports its own conversation (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID): the only way
   // to learn it after --continue, a fork or a new Codex session, and it follows the author through a /clear.
@@ -1501,24 +1907,67 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     mkdirSync(join(runDir, "bin"), { recursive: true, mode: 0o700 });
     writeFileSync(join(runDir, "bin", "pair"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(options.entry)} "$@"\n`, { mode: 0o700 });
     chmodSync(path, 0o600);
+    // With the worktree held, before this run's record replaces the last one.
+    const previous = readAuthorRecord(options.stateDir, options.root);
+    const source = options.handoff ? sourceOf(previous, options.root, session) : undefined;
+    if (options.handoff && source?.source.key !== options.handoff.key) {
+      throw new Error("the last author here changed while you confirmed; run pair start again");
+    }
+    if (previous) {
+      const bare = (record: AuthorRecord): AuthorRecord => { const copy = { ...record }; delete copy.worked; delete copy.recent; delete copy.delivered; return copy; };
+      const lastWorked = previous.run === undefined ? bare(previous) : previous.worked; // a record from before 0.13 counts as its own
+      const recent = previous.session && transcriptPath(previous.backend, previous.session, options.root) ? bare(previous) : previous.recent;
+      carried = { ...(lastWorked ? { worked: lastWorked } : {}), ...(recent ? { recent } : {}) };
+    }
+    delivered = previous?.delivered;
     saveState(options.stateDir, state); // the guardian's cleanup needs it, so startup fails without it
-    recordAuthor((problem) => console.error(`pair: warning: ${problem}`));
     server.on("connection", (socket) => answer(socket, async (request) => {
       if (request.action === "status") return { state };
       if (request.action === "stop") {
         if (request.run !== undefined && request.run !== run) throw new Error("another auto session runs here now; nothing was stopped");
-        await shutdown();
+        stopTurn?.("auto mode stopped");
+        const stopped = shutdown(); // marks the start as stopping before the turn's end can launch the author
+        await turnDone;
+        await stopped;
         return { ok: true };
       }
       if (request.action === "reviewer") return { message: configure(request) };
       if (request.action === "review") {
         // Only the root's author is the session's resume identity, whatever ID a subagent reports.
         if (request.root === undefined || request.root === options.root) learnAuthor(request.author, request.run);
+        markWorked(request.run); // a subagent's request is the author's work too
         await review(request.file, request.run, request.root);
         return { ok: true };
       }
+      if (request.action === "brief") {
+        if (request.run !== run) { throw new Error("this author belongs to a different auto run"); }
+        if (request.root === undefined || request.root === options.root) {
+          learnAuthor(request.author, request.run);
+          // The task reached this conversation (a failed launch delivers nothing): resuming it won't offer it again.
+          if (options.handoff && authorId) {
+            const sessions = delivered?.key === options.handoff.key ? delivered.sessions : [];
+            if (!sessions.includes(authorId)) {
+              delivered = { key: options.handoff.key, sessions: [...sessions, authorId] };
+              recordAuthor((problem) => log(`pair: ${problem}\n`));
+            }
+          }
+        }
+        return { file: briefFile };
+      }
       return { error: "unknown auto action" };
     }));
+    // Before the guardian, which a Ctrl-C would stop: here it skips the turn instead.
+    let continuation: string | undefined;
+    if (options.handoff && source) {
+      const note = options.handoff.mode === "turn" ? await askForHandoff(source.source) : undefined;
+      if (stopping) { return authorCode; }
+      continuation = continueText(source, note, digest(), options.openThreads(), authorName, reviewerName);
+    }
+    // From here the author is this worktree's: what a handoff turn's hooks changed isn't its work.
+    launchedAt = new Date().toISOString();
+    startFingerprint = digest();
+    recording = true;
+    recordAuthor((problem) => console.error(`pair: warning: ${problem}`));
     guardian = fork(options.entry, ["_auto-guardian"], { cwd: options.root, stdio: ["inherit", "inherit", "inherit", "ipc"] });
     state.guardianPid = guardian.pid;
     update();
@@ -1569,8 +2018,15 @@ export async function startAuto(options: AutoOptions): Promise<number> {
         output.delete(event.id);
         if (event.id === "author") {
           if (!stopping) authorCode = event.result.code ?? 1;
-          if (!stopping && spawned && (event.result.code !== 0 || event.result.signal)) {
-            console.error([`pair: the ${options.author} author ended unexpectedly (${event.result.signal ?? `exit ${event.result.code}`}); stopping this session`, ...lastAuthor(options.stateDir, options.root)].join("\n"));
+          if (spawned) {
+            // The checkout at the author's exit: whether this run worked, and what a later start compares with.
+            endFingerprint = digest();
+            if (startFingerprint?.kind === "ok" && endFingerprint.kind === "ok" && startFingerprint.digest !== endFingerprint.digest) { worked = true; }
+            recordAuthor((problem) => log(`pair: ${problem}\n`));
+            const unexpected = !stopping && (event.result.code !== 0 || event.result.signal);
+            console.error([unexpected
+              ? `pair: the ${options.author} author ended unexpectedly (${event.result.signal ?? `exit ${event.result.code}`}); stopping this session`
+              : `pair: the ${options.author} author exited`, ...lastAuthor(options.stateDir, options.root)].join("\n"));
           }
           if (!spawned) { // otherwise pair start would exit 1 without a word
             state.error = `the ${options.author} author couldn't start: ${event.result.error ?? "unknown error"}`;
@@ -1656,18 +2112,21 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     writeFileSync(authorPromptFile, authorPrompt, { mode: 0o600 });
     // Codex has no append-from-file option; its first message points at the file, which instructions say to reread after compaction.
     if (options.author === "codex") authorEnv.PAIR_AUTO_PROMPT_FILE = authorPromptFile;
+    // pair brief gives the instructions Codex has no option for, and any task to continue; it also reports the conversation (spec §1).
+    const waitOrContinue = continuation ?? "Wait for the user's task.";
+    writeFileSync(briefFile, options.author === "codex" ? `${authorPrompt}\n\n${waitOrContinue}` : waitOrContinue, { mode: 0o600 });
     const authorArgs = options.author === "claude"
       ? [
         ...options.authorArgs, ...(options.session.kind === "new" ? ["--session-id", options.session.id] : []),
         "--settings", JSON.stringify({ sandbox: { network: { allowUnixSockets: [path] }, filesystem: { allowWrite: [channelGrant] } } }), "--append-system-prompt-file", authorPromptFile,
         // A new user turn on every launch, so a resumed conversation whose recorded instructions name an old run's path,
         // or another pairing, gets the current ones.
-        `Act as the pair author described in your system instructions and wait for the user's task. Run pair as "$PAIR_BIN" in this launch; an absolute .../auto-*/bin/pair path from an earlier launch no longer exists. In this launch your pair name is ${authorName} and your reviewer is ${reviewerName}: pass --as ${authorName} --to ${reviewerName}, even if earlier instructions in this conversation named others.`,
+        `Act as the pair author described in your system instructions. Before anything else, run "$PAIR_BIN" brief and follow what it prints for this launch. Run pair as "$PAIR_BIN" in this launch; an absolute .../auto-*/bin/pair path from an earlier launch no longer exists. In this launch your pair name is ${authorName} and your reviewer is ${reviewerName}: pass --as ${authorName} --to ${reviewerName}, even if earlier instructions in this conversation named others.`,
       ]
       // --cd: a resumed Codex session may otherwise switch to the directory it was recorded in, off this channel.
       // The Codex TUI may run its session on Codex's shared app-server daemon, whose commands get the daemon's
       // environment instead of this one; pair's variables also go in as config, which reaches the session's commands.
-      : [...options.authorArgs, "--cd", options.root, "--add-dir", channelGrant, ...codexShellEnv(authorEnv), "--", `Before taking any other action, read the instruction file at ${JSON.stringify(authorPromptFile)} and follow its instructions for this launch, which supersede earlier pair launch instructions. If you cannot read it, report that and stop. Then wait for the user's task.`];
+      : [...options.authorArgs, "--cd", options.root, ...(savedRoots ? [] : ["--add-dir", channelGrant]), ...codexShellEnv(authorEnv), "--", `Before taking any other action, run "$PAIR_BIN" brief and follow what it prints: this launch's pair instructions, which supersede earlier pair launch instructions. If it fails, read the instruction file at ${JSON.stringify(briefFile)} instead and follow it; if you cannot read that either, report that and stop.`];
     if (options.author === "claude") console.error(`pair: for this session only, Claude's sandbox.network.allowUnixSockets includes ${path} and sandbox.filesystem.allowWrite includes ${channelGrant}`);
     sendGuardian({ type: "launch", job: { id: "author", executable: paths[options.author]!, args: authorArgs, cwd: options.root, env: authorEnv, interactive: true, timeoutMs: 0 } satisfies Job });
     state.phase = "idle";

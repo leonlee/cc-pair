@@ -323,7 +323,14 @@ use; an agent racing it is the documented limit.
 
 Each auto-mode agent gets write access to its own channel only: Claude through `--settings`
 (`sandbox.filesystem.allowWrite`, which still applies under `--setting-sources user`), Codex through
-`--add-dir`. A serving author's grant is pair's home, where its subagents' channels are. A Claude
+`--add-dir`. A serving author's grant is pair's home, where its subagents' channels are. Codex 0.178.0
+keeps a resumed conversation's saved workspace roots and refuses an `--add-dir` it can't confirm
+there before resuming, so pair checks `codex --version` and leaves `--add-dir` out of a resumed Codex
+author's arguments for those versions: a conversation pair started has the channel among its roots.
+The probe runs first, before the socket, any state and the guardian (whose heartbeat it must not hold
+up), so a Ctrl-C while it waits leaves nothing behind, and counts only a successful `codex-cli X.Y.Z`
+line. A resume doesn't narrow the saved roots either: a conversation started with
+`--serve-worktrees` keeps pair's home writable when resumed without it. A Claude
 reviewer's `--allowedTools` names the run's wrapper path inside comma-joined rules, so pair start
 refuses a path with a comma or a parenthesis rather than let it end a rule early.
 
@@ -372,8 +379,8 @@ when pair can set or read it: pair passes `--session-id` to a new Claude convers
 ID of Claude's `--resume <uuid>` or Codex's `resume <uuid>`. Codex is resumed only by ID, since a
 name, a search or `--last` could pick another directory's conversation. In every other case (a new
 Codex conversation, `--continue`, `--fork-session`, a `--resume` name or search term), the author's
-review request carries the ID its CLI sets for the commands it runs, `CLAUDE_CODE_SESSION_ID` or
-`CODEX_THREAD_ID`. The owner accepts it only as a UUID with this run's ID, and the launcher removes
+author's first `pair brief`, or else its review request, carries the ID its CLI sets for the commands
+it runs, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. The owner accepts it only as a UUID with this run's ID, and the launcher removes
 both variables from the author's inherited environment so a stale value can't be reported. This
 also follows the author through a `/clear`. `--continue` together with `--resume` is refused.
 
@@ -390,8 +397,51 @@ the record by itself.
 An author's prompt lives in a file in the run directory, not on its command line: the prompt names
 pair commands, and there `pkill -f "pair wait …"` matched every auto-mode author. Claude takes it
 with `--append-system-prompt-file`. Codex has no append-from-file option (its instructions file
-replaces Codex's own), so its first message only points at the file, and `PAIR_AUTO_PROMPT_FILE`
-lets the instructions reread it after compaction. A reviewer's round prompt stays on its command
+replaces Codex's own), so its first message tells it to run `pair brief`, which prints them, and
+names the file as the fallback; `PAIR_AUTO_PROMPT_FILE` lets the instructions reread it after
+compaction. Claude's first message tells it to run `pair brief` too. `brief` goes through the
+owner's socket with the run's ID: it reports the conversation and gets the path of this launch's
+text, a file in the run directory (the Codex fallback names it too), so anything a launch adds (the
+handoff below) never reaches a command line and no socket limit applies to it.
+
+### Changing the author
+
+`docs/specs/author-handoff.md` is the spec. `author.json` also keeps the run's ID, its launch time,
+the checkout's fingerprint at launch and at exit (the one `pair test` takes), `worked`, a copy of the
+latest run that worked (a managed send from the run, a subagent's included, or a fingerprint that
+changed from launch to exit), and `recent`, the latest earlier run whose transcript exists. A run
+that did neither keeps the previous `worked`, so a failed launch or a talk-only run can't hide the
+run that worked; a record from before these fields counts as its own `worked`.
+
+`pair start` picks the source before asking anything: `worked`, else the latest known run with a
+transcript, else the current record for its pointers only. It names a later run with a transcript
+when one launched after the source, and offers nothing when the incoming conversation is the source,
+or one that `pair brief` already gave this source's task: `author.json` keeps `delivered`, the
+source's key and those conversations' IDs, carried from run to run so idle launches can't drop it,
+and recorded only on delivery, so a failed launch hands nothing over. An ID a `/clear` brings isn't
+in it.
+After the question, with the socket held, the owner reads the record again and stops if the source
+changed meanwhile, so a start that raced it can't hand over the wrong run.
+
+The handoff turn runs in the foreground, before the guardian is forked: Ctrl-C there skips the turn
+instead of stopping the session. Like a reviewer, it gets its own process group, stopped as a whole
+(a hook's helper too) when the CLI exits, at the time limit, or on `pair stop`, which waits for it;
+its pipes are read for at most a second after the CLI exits or the group is killed, so a helper
+that left the group can't hold the start, and the CLI's result stands. The run's record, launch time
+and launch fingerprint are written only after the turn, as the author launches, so a start stopped
+during the turn leaves the last author's record, and a hook's edit during the turn isn't the new
+author's work. It is one headless turn on the source conversation that changes
+neither it nor the checkout: Claude with `-p --resume <id> --no-session-persistence --tools ""`,
+Codex with `--sandbox read-only exec fork <id> --ephemeral`, a fork because Codex doesn't apply
+`--ephemeral` to a resume. It runs with the user's configuration, hooks and integrations included:
+pair turns off only tools and saving. The prompt gives the checkout's HEAD, short status and open
+threads. Its JSON stream gives the note and the usage, printed for every attempt (a Codex fork reports
+its conversation's running total, the source's included, so pair subtracts the source transcript's
+last total); there is no
+retry, and a failure falls back to the records. The note is saved as `handoff.json` with the
+source's key (run and session) and reused while the key matches. `pair brief` gives the new author
+the note, the transcript paths, each open thread and what to do with it, and how the checkout
+compares with the note and the source's exit. A reviewer's round prompt stays on its command
 line; killing a reviewer fails only that round. No pattern is safe: the run directory's path still
 contains `pair`.
 
