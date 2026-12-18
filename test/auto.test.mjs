@@ -1187,6 +1187,8 @@ test("a Codex author's command line points at its instructions and names no pair
   assert.ok(prompt.includes(FAILED_REVIEW_RULE.replaceAll("{{AGENT}}", "codex")));
   assert.match(prompt, /Never append & to a pair command/);
   await f.command(["stop"]);
+  // The launcher removes the run directory after closing the socket that carried the stop reply.
+  assert.equal((await f.completed).code, 0, f.output());
   assert.ok(!existsSync(file), "the file goes with its run");
 });
 

@@ -1,11 +1,15 @@
 # Changelog
 
-## Unreleased
+## 0.13.2 (2026-12-18)
 
-- `pair stop` warns if it cannot confirm that managed process groups exited or detects
-  a Codex conversation still open elsewhere. A Codex resume waits briefly for the
-  conversation to close. If it stays busy, pair leaves the previous author record intact
-  and tells you how to retry.
+- `pair stop` now warns if it cannot confirm that all managed process groups exited or
+  if it detects that another app or terminal still has the Codex conversation open.
+- When resuming a busy Codex conversation, pair waits briefly for it to close. If it
+  stays busy, pair exits before launching the author and keeps the previous restart
+  command. Close the conversation in the other app or terminal, then retry the same
+  command.
+
+These checks are best effort. Pair leaves shared Codex services and lock files untouched.
 
 ## 0.13.1 (2026-12-18)
 
