@@ -244,7 +244,9 @@ pairing in any shell.
 When the command doesn't name the author's CLI and stdin and stdout are terminals (no `--yes`),
 pair asks first: a resume when this checkout (or the given `--worktree`) has a usable record. The
 record keeps its session's pair start arguments (`start`, as in its restart command, with the reviewer
-settings it last had), and resuming adds them with `--resume`, asking nothing else. An added option
+settings it last had). Resuming reuses those arguments with `--resume`. Unless the command line
+specifies a reviewer model or effort, pair asks whether to keep the recorded reviewer settings.
+Declining reopens the model and effort questions. An added option
 that the command line also gives, on either side of `start`, is left out, so the command line's
 wins. Those arguments may name a CLI's path, so such a record is offered even when its CLI isn't on
 PATH. A record written by an older pair fixes only the author's CLI and the location. Otherwise pair asks for the CLIs, the location with a resume for that
@@ -263,7 +265,9 @@ The checks run first: options and the pairing, the forwarded argument allowlists
 confirmation is the private socket directory, which is created if missing so its ownership and
 mode can be checked. Pair then prints the plan: the worktree, the author's
 conversation and the reviewer's settings. With a terminal on stdin and stdout and no `--yes`, it
-waits for Enter; readline releases stdin before the guardian launches the author.
+offers a handoff when eligible (see [Changing the author](#changing-the-author)), then accepts
+Enter, `y` or `yes` at the final confirmation. Readline releases stdin before the guardian
+launches the author.
 
 A new `--worktree` is created on branch `NAME`, and pair verifies `refs/heads/NAME` afterwards, so
 a tag named `NAME` can't win. A reused one only has to belong to the repository (same top level and
@@ -379,7 +383,7 @@ when pair can set or read it: pair passes `--session-id` to a new Claude convers
 ID of Claude's `--resume <uuid>` or Codex's `resume <uuid>`. Codex is resumed only by ID, since a
 name, a search or `--last` could pick another directory's conversation. In every other case (a new
 Codex conversation, `--continue`, `--fork-session`, a `--resume` name or search term), the author's
-author's first `pair brief`, or else its review request, carries the ID its CLI sets for the commands
+first `pair brief`, or else its review request, carries the ID its CLI sets for the commands
 it runs, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. The owner accepts it only as a UUID with this run's ID, and the launcher removes
 both variables from the author's inherited environment so a stale value can't be reported. This
 also follows the author through a `/clear`. `--continue` together with `--resume` is refused.
@@ -413,7 +417,7 @@ changed from launch to exit), and `recent`, the latest earlier run whose transcr
 that did neither keeps the previous `worked`, so a failed launch or a talk-only run can't hide the
 run that worked; a record from before these fields counts as its own `worked`.
 
-`pair start` picks the source before asking anything: `worked`, else the latest known run with a
+`pair start` picks the source before the handoff question: `worked`, else the latest known run with a
 transcript, else the current record for its pointers only. It names a later run with a transcript
 when one launched after the source, and offers nothing when the incoming conversation is the source,
 or one that `pair brief` already gave this source's task: `author.json` keeps `delivered`, the
@@ -425,20 +429,20 @@ changed meanwhile, so a start that raced it can't hand over the wrong run.
 
 The handoff turn runs in the foreground, before the guardian is forked: Ctrl-C there skips the turn
 instead of stopping the session. Like a reviewer, it gets its own process group, stopped as a whole
-(a hook's helper too) when the CLI exits, at the time limit, or on `pair stop`, which waits for it;
+(a hook's helper too) when the CLI exits, at the five-minute limit, or on `pair stop`, which waits for it;
 its pipes are read for at most a second after the CLI exits or the group is killed, so a helper
 that left the group can't hold the start, and the CLI's result stands. The run's record, launch time
 and launch fingerprint are written only after the turn, as the author launches, so a start stopped
 during the turn leaves the last author's record, and a hook's edit during the turn isn't the new
-author's work. It is one headless turn on the source conversation that changes
-neither it nor the checkout: Claude with `-p --resume <id> --no-session-persistence --tools ""`,
+author's work. The CLI runs one headless turn without saving changes to
+the source conversation: Claude with `-p --resume <id> --no-session-persistence --tools ""`,
 Codex with `--sandbox read-only exec fork <id> --ephemeral`, a fork because Codex doesn't apply
 `--ephemeral` to a resume. It runs with the user's configuration, hooks and integrations included:
-pair turns off only tools and saving. The prompt gives the checkout's HEAD, short status and open
-threads. Its JSON stream gives the note and the usage, printed for every attempt (a Codex fork reports
-its conversation's running total, the source's included, so pair subtracts the source transcript's
-last total); there is no
-retry, and a failure falls back to the records. The note is saved as `handoff.json` with the
+a hook can still change the checkout. The prompt gives the checkout's HEAD, short status and open
+threads. Its JSON stream gives the note and the usage, with an explicit “usage unknown” when the CLI
+omits the counters. For a Codex fork, pair subtracts the source transcript's last total from the
+running total when all counters allow it. Otherwise it shows the reported counts. A failure
+falls back to the records without a retry. The note is saved as `handoff.json` with the
 source's key (run and session) and reused while the key matches. `pair brief` gives the new author
 the note, the transcript paths, each open thread and what to do with it, and how the checkout
 compares with the note and the source's exit. A reviewer's round prompt stays on its command
@@ -451,10 +455,10 @@ for the managed send, or the next request, to archive, so it can't take that sen
 
 Claude records a conversation's system prompt on its first request and reuses it on resume, so the
 author prompt names `"$PAIR_BIN"` rather than the run directory. Every launch also sends a first
-user message naming `"$PAIR_BIN"` and the launch's pairing (`--as`, `--to`), for conversations whose
-instructions an older pair, or another pairing, recorded. The
-Claude reviewer keeps the absolute wrapper path, because its `--allowedTools` rules match the literal
-command, and its sessions are resumed only within one run.
+user message telling the author to run `"$PAIR_BIN" brief`. Claude gets this launch's pairing
+in that message and Codex gets it in the brief, even on resume. The Claude reviewer keeps the
+absolute wrapper path because its `--allowedTools` rules match the literal command and its
+sessions are resumed only within one run.
 
 ### Supervision
 

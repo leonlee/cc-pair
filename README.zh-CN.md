@@ -2,13 +2,28 @@
 
 [English](README.md) | 中文
 
-`pair` 让 Claude Code 和 Codex 互相审查代码，也可以自己审自己：Claude 审 Claude，Codex 审 Codex。
-一个 agent 负责写（作者），另一个负责审（审查者），双方通过共享目录里的文件交换消息，角色对等。
+你在一个终端里把任务交给作者，另一个 agent 负责审查。Claude Code 和 Codex 可以互审，也可以让两个角色使用同一个 CLI。双方通过共享目录里的文件交换消息。
 
-- **自动模式**：`pair start` 打开作者会话，每一轮审查自动启动审查者，审查结果直接返回给作者。
-- **手动模式**：两个 agent 都由你自己启动，Codex 由 MCP 服务唤醒，不需要轮询。
+本文是英文 README 的精简版。协议、存储结构和已知限制见 [DESIGN.md](DESIGN.md)。
 
-本文是英文 README 的精简版。完整说明以英文版为准，协议、存储结构和已知限制见 [DESIGN.md](DESIGN.md)。
+## 第一次审查
+
+在 macOS 或 Linux 上安装 Node.js 22 或更高版本，登录 Claude Code 和 Codex，然后在自己的终端里进入仓库，运行：
+
+```sh
+npm install -g claude-codex-pair
+pair start codex
+```
+
+确认 worktree 和分工，在 `Start? [Y/n]` 处按回车。pair 会补齐缺少的说明文件并打开 Codex。接下来直接给 Codex 布置任务，例如：
+
+> 最后一页没填满时，总页数少算了一页。请修复这个问题，补上回归测试，用 `pair test` 运行检查，再附上测试证据请 Claude 审查。
+
+每轮审查时，pair 都会启动 Claude，把结论直接返回给 Codex。Claude 要求修改时，Codex 会逐条核实并回复。你可以在同一个 worktree 的另一个终端用 `pair status` 查看进度，用 `pair history` 查找已结束的线程。审查通过后，由你决定何时合并。
+
+想让 Claude 当作者，启动时用 `pair start claude`。Windows 用户请用[手动模式](#5-手动模式)。较大功能的示例见[工作流](#6-工作流)。
+
+本文跟随主分支更新。任务交接、`pair brief` 等尚未发布到 npm 的变更见[更新日志](CHANGELOG.md#unreleased)。
 
 ## 特性
 
@@ -21,24 +36,10 @@
 - **测试证据**：`pair test` 记录检查结果和代码状态的指纹，审查者可以直接采信，不必重跑（[§6.4](#64-测试证据)）。
 - **随时调整审查者**：`pair reviewer` 不用重启就能更换审查者的模型或 effort。
 - **Worktree**：每个 worktree 一个独立通道，多组 pair 可以并行。
+- **任务交接**：新对话可以通过交接说明或现有记录接手任务（[§3.5](#35-更换作者)）。
 - **可恢复**：作者对话可续接；审查失败时请求留在磁盘上可重试；有历史记录和重置功能。
 - **安全护栏**：审查者按说明只读，pair 不放宽任何权限，作者也不能挑选审查自己的模型（[§11](#11-安全)）。
 - **小巧**：一个没有运行时依赖的 Node CLI。agent 通过 Claude skill 和 `AGENTS.md` 里的一段说明学会用法，你用自然语言吩咐即可。
-
-手动模式下，一个审查线程大致是这样（自动模式下，审查者由 pair 每轮自动启动）：
-
-```
-终端 A：claude                              终端 B：codex（"be my reviewer"）
-  完成任务
-  pair send request ──▶ ~/.pair/<repo>-<hash>/claude-to-codex/<thread>/001-request.md
-  pair wait  ⏳                              pair wait ◀── 收到请求
-                    002-review.md ◀── pair send review --verdict changes
-  核对问题，修复
-  pair send response ──▶ 003-response.md
-  pair wait  ⏳                              pair wait ◀── 复查修复
-                    004-review.md ◀── pair send review --verdict approve
-  完成 ✓
-```
 
 ## 1. 术语
 
@@ -54,7 +55,7 @@
 npm install -g claude-codex-pair     # 需要 Node 22 或更高版本，安装 `pair` 命令
 ```
 
-手动模式下，两个 agent 的沙箱都必须能写通道根目录。`pair init` 会打印带你实际路径的配置片段，默认路径下是：
+手动模式下，两个 agent 的沙箱都必须能写当前 worktree 的通道。以下示例授权整个根目录，也可以缩小到单个通道。`pair init` 会打印带你实际路径的配置片段，默认路径下是：
 
 ```toml
 # ~/.codex/config.toml
@@ -67,7 +68,7 @@ writable_roots = ["/Users/you/.pair"]
 "sandbox": { "filesystem": { "allowWrite": ["~/.pair"] } }
 ```
 
-自动模式不需要这些设置：`pair start` 只授权每个会话写它自己的通道。
+自动模式启动新会话时由 `pair start` 授权。续接 Codex 时的限制见[作者对话](#32-作者对话)。
 
 agent 通过 worktree 里的说明文件学会 pair：Claude Code 读 `.claude/skills/pair/SKILL.md`，Codex 读 `AGENTS.md` 里标记过的一段。`pair start` 会在缺少时写入；手动模式需要在每个 worktree 里运行一次 `pair init`。
 
@@ -83,7 +84,7 @@ pair start claude claude   # Claude 审 Claude（审查者名为 claude_reviewer
 
 第一个词是作者的 CLI，第二个是审查者的（默认是另一个）。
 
-**引导式启动**：在终端里直接运行 `pair start`（不带 CLI）会依次提问：
+在终端里直接运行 `pair start` 可进入**引导式启动**。如果命令行、`--as` 或 `PAIR_AGENT` 已经指定了作者 CLI，pair 会跳过以下引导问题。
 
 1. 是否续接这个 checkout 上次记录的对话（有记录时才问，回车即续接）。续接会沿用当时的 CLI、名字等设置，并显示审查者的模型和 effort：回车保留，输入 `n` 重新选择。
 2. 作者和审查者的 CLI；
@@ -102,7 +103,7 @@ pair:   review time limit 1800s per round · reviewer launches no limit
 Start? [Y/n]
 ```
 
-回车开始；其他输入、Ctrl-C 或输入结束都会取消。`-y` 不等待直接开始。
+如果有可接手的任务，pair 会先问[是否继续](#35-更换作者)。在最后的 `Start? [Y/n]` 处按回车或输入 `y`、`yes` 即可启动。其他回答、Ctrl-C 或输入结束都会取消。`-y` 跳过这两个问题，除非同时指定 `--handoff`，否则不会接手上次的任务。
 
 之后像平常一样给作者布置任务。作者每次发出请求或回复，pair 就启动审查者跑一轮，审查结果直接返回给作者的 `pair send`。
 
@@ -122,13 +123,13 @@ Start? [Y/n]
 | 选项 | 默认 | 含义 |
 |---|---|---|
 | `-y`、`--yes` | 等待回车 | 不等待直接开始 |
-| `--handoff turn\|records` | 终端里询问；否则不接手 | 接手上一个作者的任务：`turn` 先让它的对话写交接说明，`records` 不写（[§3.5](#35-更换作者)） |
+| `--handoff turn\|records` | 终端里询问；否则不接手 | 接手上一个作者的任务：`turn` 复用或请求交接说明，`records` 只用现有记录（[§3.5](#35-更换作者)） |
 | `--reviewer-args="ARGS"` | 无 | 传给审查者的更多选项（必须用 `=` 写法） |
 | `--serve-worktrees` | 关 | 同时审查子代理各自的 worktree（[§6.3](#63-并行工作)） |
 | `--reviewers N` | 1（最多 8） | 同时进行的审查轮数，需配合 `--serve-worktrees` |
 | `--claude PATH`、`--codex PATH` | `PATH` 上第一个 | 各 CLI 的绝对路径 |
 | `--timeout SECONDS` | 1800（最多 86400） | 每轮审查的时限，不计系统睡眠时间 |
-| `--max-reviews N` | 0（不限） | 本次运行允许启动审查者的次数，含重试 |
+| `--max-reviews N` | 0（不限） | 本次运行允许启动审查者的次数，含重试和其他受管 worktree 的审查 |
 | `--grace SECONDS` | 2（最多 30） | 终止与强制终止之间的等待 |
 
 ```sh
@@ -140,17 +141,19 @@ pair start claude --worktree feature/login --resume
 
 ### 3.2. 作者对话
 
+**续接**会用原来的 CLI 重新打开同一段对话。要把任务交给另一段对话，用[任务交接](#35-更换作者)。如果还想保留审查者等设置，最简单的办法是运行 `pair start`，按提示接受上次的对话和审查者。
+
 | 要续接 | Claude 作者 | Codex 作者 |
 |---|---|---|
 | 指定的对话 | `pair start claude -- --resume <id>` | `pair start codex -- resume <id>` |
 | worktree 里最新的对话 | `pair start claude -- --continue` | 不支持 |
 | pair 上次为这个 worktree 记录的对话 | `pair start claude --resume` | `pair start codex --resume` |
 
-pair 会为每个 worktree 记录作者的对话 ID。`pair status` 和 `pair stop` 会显示这个 ID，以及一条在该 worktree 里续接它的重启命令。
+pair 为每个 worktree 记录作者对话 ID。启动时还不知道 ID 的话，作者的第一条命令 `pair brief` 或首次审查请求会报告它。作者退出时，pair 会显示已知的 ID 和重启命令。运行 `pair stop` 或在停止后运行 `pair status` 也能看到这些信息。
 
-Codex 0.178.0 起，续接对话会沿用对话保存的工作区根目录，遇到无法在其中确认的 `--add-dir` 就直接退出。所以续接这些版本的 Codex 作者时，pair 不再传 `--add-dir`。pair 启动过的对话，根目录里本来就有它的通道；在 pair 之外开始的 Codex 对话没有，它的 `pair send` 会因沙箱失败，并提示要加的设置。
+带 CLI 的 `pair start claude --resume` 只续接对话，审查者等设置取自这次的命令行，没写的用默认值。引导式启动和上面提到的重启命令会沿用保存的设置，包括通过 `pair reviewer` 做的调整。
 
-带 CLI 的 `pair start claude --resume` 只续接对话，审查者等其他设置取自这次的命令行（没写就用默认值）。要连同记录下来的设置（包括 `pair reviewer` 保存的审查者设置）一起续接，就直接运行 `pair start`（引导式），或者用那条重启命令。
+检测到 Codex 0.178.0 或更高版本时，pair 续接作者对话会省略 `--add-dir`。此时 Codex 沿用对话保存的工作区根目录。在 pair 之外开始的对话可能没有通道写权限，续接时才加上 `--serve-worktrees` 也可能导致子代理无法写入各自的通道。需要新权限时，带上所需选项启动新对话。续接时去掉 `--serve-worktrees` 也会保留原有授权，详见[安全](#11-安全)。
 
 ### 3.3. 控制与恢复
 
@@ -165,7 +168,7 @@ pair stop            # 停止作者、审查者及其工具
 ```
 
 - 一个 worktree 同时只能有一个启动器。
-- 审查者启动失败、没给结论就退出或超时，请求都会留在磁盘上；作者用 `pair wait --as <作者>` 重试。如果报错显示重试也没用（内容被拒、未登录、额度用完），作者会直接来问你，不会白白再启动一次。
+- 审查者启动失败、没给结论就退出或超时，请求都会留在磁盘上；作者会把错误显示给你，通常用 `pair wait --as <作者>` 重试一次。同样的错误再次出现时，作者会停下来请你决定。如果报错显示重试也没用（内容被拒、未登录、额度用完），作者会直接来问你，不会白白再启动一次。
 - `pair status` 显示正在进行的一轮和上一轮的结果，以及审查者用了多少 token（从 CLI 自己的会话文件读取；Claude 这一轮如果压缩过上下文，则不显示）。启动前设置 `PAIR_BELL=1`，每轮结束时终端会响铃。
 - 退出作者会停止它管理的所有进程。
 
@@ -197,15 +200,26 @@ pair start claude      # 任务原本是 Codex 在做
 
 `pair start` 会显示上一个干过活的作者、它结束后工作区有没有变过、还开着的审查线程，然后在 `Start? [Y/n]` 之前问 `Continue this task? [Y/n/r]`：
 
-- **Y**：先在上一个作者的对话上跑一次无头回合，让它写交接说明（目标、决定、做完和没做完的、检查、开着的线程、进行中的操作、下一步）。Claude 不带工具、不保存会话（`--no-session-persistence`）；Codex 用只读、不保存的分叉（`exec fork --ephemeral`）。原对话保持不变。这一回合要读完它的整个上下文，会消耗 token：pair 运行前会说明，运行时显示说明内容，结束后报告用了多少 token（失败也报告）。Ctrl-C 跳过。失败（额度用完、未登录、超时）不重试，退回只用 pair 的记录。说明会保存下来，作者启动失败后再次启动会直接复用，不会再花一次。
-- **r**：只用 pair 的记录接手：上一个作者的对话记录、工作区和线程，由新作者自己去读。
-- **n**（或 `-y` 不带 `--handoff`）：不接手。没有终端时用 `--handoff turn` 或 `--handoff records` 回答这个问题。
+- **Y** 优先复用同一次运行、同一段对话留下的交接说明。没有可复用的说明时，等你确认启动后，pair 让原作者用一个无头回合总结目标、决定、进度、检查、未结线程、正在进行的操作和下一步。这个回合会读取对话上下文，消耗 token。pair 会提前提示并显示生成的说明。即使回合失败，pair 也会报告 token 用量，或说明用量未知。Claude 禁用工具且不保存会话，Codex 使用临时只读分叉。回合运行时按 Ctrl-C 可跳过。失败或达到五分钟时限后直接用现有记录接手，不重试。
+- **r** 只用原对话记录、工作区和线程接手，跳过生成说明的回合。
+- **n** 不接手。没有终端或使用 `-y` 时默认如此。
 
-新作者的第一条命令 `pair brief` 会给它交接说明（如果有）、对话记录的路径、开着的线程及各自怎么处理，并要求它先对照工作区核实，向你说明目标、现状和下一步，再继续。自己方向（`<作者>-to-<审查者>`）上开着的线程会挡住新请求，所以它接着这个线程（`pair send response`，或用 `pair wait` 重试）；其他方向的线程只作参考。
+找不到原对话记录时，提示变为 `Continue this task from pair's records? [Y/n]`。按回车会使用现有记录，不会请求交接说明。
 
-"上一个干过活的作者"指最近一个发过审查请求或回复、或者从启动到退出期间工作区有变化的作者；启动失败或只跑了 `pair brief` 的不算。还没有人干过活时，用最近一个有对话记录的作者（比如只和你讨论过任务的）。续接上一个作者自己的对话，或续接已经接过这次交接的对话（比如切换后的 `pair start codex --resume`），都不会再问。
+也可以在启动时直接选择交接方式。同一个 CLI 的新对话也能接手。以下两条命令任选其一。
 
-这一回合和那个 CLI 的普通会话一样运行：你或组织为它配置的 hook、MCP 服务器等集成照常生效，pair 只关掉工具和保存。
+```sh
+pair start claude --handoff records   # 只用现有记录
+pair start claude --handoff turn      # 复用或请求交接说明
+```
+
+两条命令都跳过交接问题。在终端里，除非加上 `-y`，仍需确认 `Start?`。没有可交接的来源时，两者都会报 `nothing to continue`。
+
+新作者的第一条命令 `pair brief` 会给它交接说明（如果有）、可用的对话记录路径、开着的线程及各自怎么处理，并要求它先对照工作区核实，向你说明目标、现状和下一步，再继续。自己方向（`<作者>-to-<审查者>`）上开着的线程会挡住新请求，所以它接着这个线程（`pair send response`，或用 `pair wait` 重试）；其他方向的线程只作参考。
+
+"上一个干过活的作者"指最近一个发过审查请求或回复、或者从启动到退出期间工作区有变化的作者；启动失败或只跑了 `pair brief` 的不算。没有符合条件的运行时，优先选最近一段有记录的对话，找不到时使用当前保存的作者信息。若还显示 `later run`，说明有一段更晚的对话，但 pair 没看到它做过上述工作。按 ID 续接来源对话，或续接已经通过 `pair brief` 接过这一来源任务的对话，都不会再问。
+
+这一回合和那个 CLI 的普通会话一样运行：你或组织为它配置的 hook、MCP 服务器等集成照常生效，hook 仍可能改动工作区文件。
 
 ## 4. 参与者
 
@@ -256,16 +270,19 @@ codex mcp add --env 'PAIR_CODEX=/opt/homebrew/bin/codex' pair -- '/path/to/node_
 
 ## 6. 工作流
 
-用自己的话吩咐作者，pair 命令由它来运行。在 Claude Code 里，`/pair <请求>` 会显式加载 pair 的说明。
+直接用自然语言给作者布置任务。Claude Code 可以用 `/pair <请求>` 显式加载说明，Codex 会读取 `AGENTS.md`。以下流程适用于自动和手动模式。
 
-| 对作者说 | 审查者做什么 | 线程何时结束 |
+| 任务 | 给作者的要求 | 完成条件 |
 |---|---|---|
-| “ask codex for a review” | 列出问题和严重程度：`approve` 或 `changes` | 批准，或 `PAIR_MAX_ROUNDS` 轮后升级 |
-| “ask codex to review the plan in docs/plan.md” | 审查文档：`approve` 或 `changes` | 同上 |
-| “brainstorm with codex how to …” | 提出选项和问题：`continue` 或 `complete` | 完成，最迟在最后一轮 |
-| “每个 PR 用一个子代理，各在自己的 worktree” （需 `--serve-worktrees`） | 审查每个子代理的 worktree，最多同时 `--reviewers N` 个 | 每个子代理各自结束 |
+| 能复现的缺陷 | 修复、补回归测试、[附上测试证据请求审查](#64-测试证据) | 修复通过审查 |
+| 需求明确的功能 | 写[方案](#61-方案审查)，通过审查后再实现 | 方案和实现分别通过审查 |
+| 设计尚未确定 | 先[头脑风暴](#62-头脑风暴)，请搭档独立提出选项并分析利弊 | 讨论以 `complete` 结束，决定剩余问题后再写方案 |
 
-较大的改动可以串起来：先头脑风暴方案，再写计划并审查，最后实现，并在代码审查里引用方案审查。
+例如，较大的功能可以这样交给作者：
+
+> 上传中断后要能重试，不能产生重复文件。请先和搭档讨论方案，涉及用户可见行为的选择交给我决定。把确定的方案和验收标准写入 `docs/upload-retry.md`，审查通过后再实现。用 `pair test` 运行检查，单独发起代码审查，引用获批的方案并附上测试证据。
+
+审查期间保持工作区不变。收到 `changes` 后，作者逐条核实，修复问题、说明驳回理由，或解释延期原因和跟踪位置。改动后重新运行相关检查，再附上新证据。没有未解决的高、中等级问题时，审查者可以批准。每个审查线程默认最多三轮，最后一轮仍为 `changes` 时升级给你处理。用 `pair history` 找到线程，再用 `pair history <id>` 阅读完整讨论。
 
 ### 6.1. 方案审查
 
@@ -350,16 +367,17 @@ agent 运行 `send` 和 `wait`；你通常用 `start`、`stop`、`status`、`rev
 ```
 pair start [AUTHOR_CLI [REVIEWER_CLI]] [--as NAME] [--reviewer NAME] [options] [-- AUTHOR_ARGS...]
 pair stop
+pair brief                   # 自动模式下作者运行的第一条命令
 pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
-pair reviewer --timeout SECONDS
+pair reviewer [--timeout SECONDS] [--max-reviews N]
 pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <file|->
 pair test <command>
 pair wait --as NAME [--timeout seconds]
-pair status
+pair status [--json]
 pair history [thread-id]
 pair clean --keep N
 pair reset [--as NAME] [--dry-run]
-pair init | uninit | upgrade
+pair init | uninit [--purge] | upgrade
 pair prune [PATTERN...] [--dry-run] [--yes]
 pair register | unregister [--as NAME]
 pair mcp
@@ -383,6 +401,8 @@ waiting: nobody
 auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.12.0
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
+  review time limit: 1800s per round, not counting sleep
+  reviewer launches this run: 1, no limit
   last round: thread 2026-11-06T05-19-31-945Z-da0bac · verdict approve · finished 14:57:39, took 2m7s · tokens 545.1K in (85% cached), 3.8K out
   log: /Users/you/.local/state/pair/your-repo-12345678/auto.log
 ```
@@ -444,9 +464,9 @@ Codex 需要通过 `-c 'shell_environment_policy.set.NAME="value"'` 设置这些
 
 ## 11. 安全
 
-- **审查者受限**：Codex 审查者在 `workspace-write` 沙箱中运行，按说明不得修改源码；Claude 审查者以 `dontAsk` 模式运行，只能读取、搜索和运行几个 pair 命令。两者都不会加载仓库自带的 agent 配置（如 `.claude/settings.json`、`.codex/config.toml`），以免某个分支借此运行钩子或 MCP 服务。
+- **审查者受限**：Codex 审查者在 `workspace-write` 沙箱中运行，按说明不得修改源码；Claude 审查者以 `dontAsk` 模式运行，除用户已配置的权限外，只能读取、搜索和运行几个 pair 命令。两者都不会加载仓库自带的 agent 配置（如 `.claude/settings.json`、`.codex/config.toml`），以免某个分支借此运行钩子或 MCP 服务。
 - **不放宽权限**：自动模式不会给审查者传权限绕过类选项，`--reviewer-args` 也不能改变它们的工具、权限或沙箱。
-- **只授权自己的通道**：自动模式下，每个 agent 只能写自己的通道。例外是 `--serve-worktrees`：作者被授权写整个通道根目录（`$PAIR_HOME`，通常是 `~/.pair`），因为子代理要写各自 worktree 的通道。手动模式需要的全局授权同样覆盖所有仓库的通道。
+- **通道授权**：自动模式默认给每个 agent 授予所在 worktree 的通道写权限。使用 `--serve-worktrees` 时，作者获得整个通道根目录（`$PAIR_HOME`，通常是 `~/.pair`）的写权限。Codex 0.178.0 起，续接时即使去掉这个选项，也会保留原来的授权。用户设置中的全局授权同样覆盖所有仓库的通道。
 - **终端输出转义**：`pair wait`、`history`、`status` 输出到终端时，会转义 agent 写入的控制字符。
 - **文件安全**：pair 只读取通道和 worktree 里的普通文件，限制大小，不跟随末端符号链接；说明文件只在 worktree 内、`.git` 之外读写。
 - **进程**：pair 从不按保存的 PID 或按程序名发信号。
