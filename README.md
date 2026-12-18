@@ -29,7 +29,10 @@ requests changes, Codex checks each finding and replies. You can follow the roun
 Approval ends the review. You decide when to merge.
 
 For Claude as author, start with `pair start claude`. On Windows, use
-[manual mode](#5-manual-mode). For a larger feature, see the [workflow examples](#6-workflows).
+[manual mode](#5-manual-mode).
+
+**[cc-pair best practices](docs/best-practices.md)** walks through a change from the first
+request to merge, with prompts, review diagrams and examples for parallel worktrees.
 
 This README tracks the main branch. Check [Unreleased](CHANGELOG.md#unreleased) for changes
 since the latest npm release, including author handoff and `pair brief`.

@@ -21,7 +21,9 @@ pair start codex
 
 每轮审查时，pair 都会启动 Claude，把结论直接返回给 Codex。Claude 要求修改时，Codex 会逐条核实并回复。你可以在同一个 worktree 的另一个终端用 `pair status` 查看进度，用 `pair history` 查找已结束的线程。审查通过后，由你决定何时合并。
 
-想让 Claude 当作者，启动时用 `pair start claude`。Windows 用户请用[手动模式](#5-手动模式)。较大功能的示例见[工作流](#6-工作流)。
+想让 Claude 当作者，启动时用 `pair start claude`。Windows 用户请用[手动模式](#5-手动模式)。
+
+**[cc-pair 最佳实践工作流](docs/best-practices.zh-CN.md)** 从需求讲到合并，包含可直接使用的提示词、审查流程图和多 worktree 并行开发示例。
 
 本文跟随主分支更新。任务交接、`pair brief` 等尚未发布到 npm 的变更见[更新日志](CHANGELOG.md#unreleased)。
 
