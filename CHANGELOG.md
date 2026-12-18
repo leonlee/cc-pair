@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `pair stop` warns if it cannot confirm that managed process groups exited or detects
+  a Codex conversation still open elsewhere. A Codex resume waits briefly for the
+  conversation to close. If it stays busy, pair leaves the previous author record intact
+  and tells you how to retry.
+
 ## 0.13.1 (2026-12-18)
 
 - Fix `pair upgrade` reporting success when npm reinstalled a cached older release. Pair now

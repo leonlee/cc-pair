@@ -38,7 +38,7 @@ function fixture(t, { author = "claude", scenario = "roundtrip", worker = "norma
   const socketDir = mkdtempSync("/tmp/pair-at-");
   const fake = join(root, "fake-agent");
   const env = {
-    ...process.env, CODEX_THREAD_ID: "", CLAUDECODE: "", PAIR_AGENT: "", PAIR_AUTO_ROLE: "", PAIR_AUTO_RUN: "",
+    ...process.env, CODEX_HOME: join(root, "codex-home"), CODEX_THREAD_ID: "", CLAUDECODE: "", PAIR_AGENT: "", PAIR_AUTO_ROLE: "", PAIR_AUTO_RUN: "",
     PAIR_HOME: join(root, "home"), XDG_STATE_HOME: join(root, "state"), PAIR_NO_UPDATE_CHECK: "1",
     TEST_ROOT: root, TEST_SCENARIO: scenario, TEST_WORKER: worker,
     PAIR_AUTO_SOCKET_DIR: socketDir,
@@ -456,6 +456,29 @@ test("auto stop cleans an ignoring reviewer and its descendant", { timeout: 15_0
   assert.match((await f.command(["stop"])).stdout, /cleanup completed/);
   await f.completed;
   await until(() => pids.every((pid) => !alive(pid)), "all managed processes gone");
+});
+
+test("stop reports an unconfirmed group after bounded exit checks instead of claiming cleanup", { timeout: 15_000 }, async (t) => {
+  const f = fixture(t, { scenario: "hold", setup({ root, env }) {
+    const hook = join(root, "group.cjs");
+    // Simulate a group that still appears alive to the owner. Real signals still go to the test processes.
+    writeFileSync(hook, `if (process.argv[2] === 'start') {
+      const kill = process.kill.bind(process);
+      process.kill = (pid, signal) => {
+        if (pid < 0 && signal === 0) {
+          require('node:fs').appendFileSync('probes', '1');
+          return true;
+        }
+        return kill(pid, signal);
+      };
+    }`);
+    env.NODE_OPTIONS = `--require=${hook}`;
+  } });
+  await until(() => existsSync(f.file("author.args.json")), "author started");
+  const { stdout } = await f.command(["stop"]);
+  assert.match(stdout, /couldn't confirm all managed process groups exited/);
+  assert.doesNotMatch(stdout, /cleanup completed/);
+  assert.ok(f.read("probes").length > 1);
 });
 
 test("guardian cleans workers when launcher is SIGKILLed", { timeout: 15_000 }, async (t) => {
@@ -1359,6 +1382,27 @@ test("Ctrl-C while pair start reads the Codex version leaves no socket behind", 
   await exited;
   const again = startAgain(f, ["codex", "--resume"], { TEST_AUTHOR_SESSION: id });
   assert.equal(again.status, 0, again.stderr);
+});
+
+test("Codex stop warns about a live writer but a stale lock alone never prevents resume", { timeout: 15_000 }, async (t) => {
+  const id = "01a18aac-6f8a-70d1-86ce-9728073a8693";
+  const f = fixture(t, { author: "codex", scenario: "hold", authorArgs: ["resume", id], setup({ root, env }) {
+    env.CODEX_HOME = join(root, "codex");
+    env.PATH = root + ":" + env.PATH;
+    mkdirSync(join(env.CODEX_HOME, "thread-writer-locks"), { recursive: true });
+    writeFileSync(join(env.CODEX_HOME, "thread-writer-locks", id + ".lock"), "");
+    writeFileSync(join(root, "lsof"), `#!/bin/sh
+test "$5" = "$CODEX_HOME/thread-writer-locks/${id}.lock" && test -f "$TEST_ROOT/live" || exit 1
+printf 'p1234\\nccodex\\nf30\\n'
+`, { mode: 0o700 });
+  } });
+  await until(() => existsSync(f.file("author.args.json")), "stale lock did not block");
+  writeFileSync(f.file("live"), "");
+  const { stdout } = await f.command(["stop"]);
+  assert.match(stdout, /restart it:/);
+  assert.match(stdout, /warning: Codex \(PID 1234\).*writer lock file open/);
+  await f.completed;
+  assert.ok(existsSync(join(f.env.CODEX_HOME, "thread-writer-locks", id + ".lock")));
 });
 
 test("a codex author resumes by ID, and pair stop can resume it again", { timeout: 15_000 }, async (t) => {

@@ -489,6 +489,18 @@ their own sessions or groups can escape it, and killing both supervisors can lea
 socket. Stale sockets are reported for manual inspection, never silently replaced. Windows auto mode
 is not supported.
 
+On shutdown the owner rechecks its live process groups for up to half a second after the
+guardian closes. If any are still visible, `pair stop` reports that it could not confirm
+cleanup. It never signals a group again during this check.
+
+Codex conversation ownership can outlive the managed processes. After a stop and before
+resuming a Codex author, pair checks the shared daemon's `thread/loaded/list` and, if needed,
+uses `lsof` to look for a Codex process with the thread's writer lock file open. A file alone
+can be stale. A resume retries a positive check for about two seconds before giving up,
+before claiming the socket or replacing the author record. These are best-effort checks in
+the invoking shell's Codex home. If they fail or another client races the launch, Codex
+arbitrates the write. Pair never deletes locks or stops a shared daemon.
+
 ### Served worktrees
 
 `pair start --serve-worktrees` lets one owner review its subagents' own git worktrees, as specified

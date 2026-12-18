@@ -296,6 +296,13 @@ without a CLI word, guided start also reuses that session's recorded options, su
 names and reviewer settings, and asks whether to keep the reviewer; options you type still win. The record is recovery data; pair does
 not check that the conversation still exists.
 
+If another app or terminal still has the Codex conversation open, close it there first.
+`pair stop` stops the processes it manages and warns if it detects another user of the
+conversation. A Codex resume waits briefly for it to close. If it stays busy, pair exits
+before starting an author and keeps the previous restart command. Retry the same command
+after closing the conversation. If Codex itself shows “This conversation is open in
+another app”, close it there and press `R` in Codex. Leave the lock file alone.
+
 A conversation started with pair 0.6.1 or earlier may still name an old run's pair command in its
 recorded instructions. Each launch tells the author to use `"$PAIR_BIN"` instead; if it still runs
 the old path, tell it to.

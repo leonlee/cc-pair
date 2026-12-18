@@ -1039,6 +1039,41 @@ test("a claim left by a server that died mid-send is taken over once its lease r
   }
 });
 
+test("Codex resume waits for the shared daemon and preserves the last author if still busy", { timeout: 15000 }, async () => {
+  const { root, env } = sandbox();
+  const id = "01a13922-c08f-79e3-a41f-6780876fd9c5";
+  const { codex, calls } = fakeCodex(root);
+  const daemon = fakeDaemon(root);
+  const sockets = mkdtempSync("/tmp/pair-at-");
+  const start = (...args) => promisify(execFile)(process.execPath, [CLI, "start", "codex", "-y", "--codex", codex, "--claude", codex, ...args], {
+    cwd: root, env: { ...env, CLAUDECODE: "", CODEX_HOME: daemon.home, PAIR_AUTO_SOCKET_DIR: sockets }, timeout: 8000,
+  });
+  await daemon.start();
+  try {
+    daemon.state.loaded = ["01a13922-c08f-79e3-a41f-6780876fd9c6"];
+    await start("--", "resume", id);
+    const state = join(root, "state", "pair");
+    const record = join(state, readdirSync(state)[0], "author.json");
+    const previous = readFileSync(record, "utf8");
+    daemon.state.loaded = [id];
+    await assert.rejects(start("--resume"), /shared app-server[\s\S]*Close the conversation[\s\S]*No author was started/);
+    assert.equal(readFileSync(record, "utf8"), previous);
+    assert.deepEqual(readdirSync(sockets), []);
+    assert.equal(calls().filter(call => call.startsWith("resume ")).length, 1);
+
+    const queries = daemon.state.queries;
+    const retry = start("--", "resume", id);
+    await until(() => daemon.state.queries > queries, "waiting for the previous writer");
+    daemon.state.loaded = [];
+    assert.match((await retry).stderr, /Waiting briefly/);
+    assert.equal(calls().filter(call => call.startsWith("resume ")).length, 2);
+  } finally {
+    await daemon.close();
+    rmSync(sockets, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a replacement pair mcp notifies a lost listener's session only while Codex's daemon lists it as open", async () => {
   const { root, env, ok } = sandbox();
   const thread = "01a13922-c08f-79e3-a41f-6780876fd9c5";
