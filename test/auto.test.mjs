@@ -2394,12 +2394,15 @@ test("PAIR_AUTO_UPGRADE: pair start installs a newer pair with npm and hands it 
     assert.equal(readFileSync(join(dir, "signal"), "utf8"), name);
     assert.match(stderr, /PAIR_AUTO_UPGRADE: installing claude-codex-pair 999\.0\.0 \(this is [\d.]+\)/);
     assert.deepEqual(JSON.parse(readFileSync(join(dir, "new.json"), "utf8")), { argv: ["start", "claude", "--timeout", "0"], upgrade: null }, "the same command, and the new pair doesn't upgrade again");
-    assert.equal(readFileSync(join(dir, "npm.calls"), "utf8"), "install --global claude-codex-pair@latest\nroot --global\n");
+    assert.equal(readFileSync(join(dir, "npm.calls"), "utf8"), "install --global --prefer-online claude-codex-pair@latest\nroot --global\n");
   }
   const failed = start({ NPM_INSTALL_STATUS: "1" });
   assert.match(failed.stderr, /couldn't upgrade \(npm install exited 1\); starting with [\d.]+[^]*--timeout must be a positive number/, "a failed install starts this pair");
   const elsewhere = start({ NPM_ROOT: join(dir, "elsewhere") });
-  assert.match(elsewhere.stderr, /couldn't upgrade \(npm reports its global packages in \S+elsewhere, which has no newer claude-codex-pair\); starting with [\d.]+[^]*--timeout must be a positive number/, "nor is a pair npm put out of reach run");
+  assert.match(elsewhere.stderr, /couldn't verify \S+elsewhere\S+package\.json[^]*starting with [\d.]+[^]*--timeout must be a positive number/, "never run an unverified install");
+  writeFileSync(join(global, "claude-codex-pair", "package.json"), JSON.stringify({ version: "0.0.1" }));
+  const stale = start();
+  assert.match(stale.stderr, /found 0\.0\.1[^]*starting with [\d.]+[^]*--timeout must be a positive number/, "a stale install falls back to this pair");
   assert.equal(start({ CLAUDECODE: "1" }).stderr.trim(), "pair: run pair start in your own terminal, outside Claude or Codex", "never from inside an agent");
 });
 

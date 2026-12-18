@@ -110,11 +110,18 @@ it runs unsandboxed and only reads. `status` and `init` also report a newer npm 
 at most once a day, cache the answer under the state directory, and stay quiet on failure.
 `init` also keeps files a newer pair wrote; deleting them is the way to downgrade. The refresh note goes
 to stderr after the command's own output, so `pair wait`'s first line is still the delivery or
-timeout line agents read. `pair upgrade` installs with npm, then runs the `init` of the package it
-just installed (found with `npm root --global`), not the first `pair` on PATH, because both this
-process and an older copy on PATH would write the old templates. It asks `npm view` first, so it uses
-the same registry as the install. Already on the latest version, it only runs the in-process
-refresh. If the check fails, it goes ahead with the install, which reports the actual npm error.
+timeout line agents read.
+
+`pair upgrade` asks `npm view` for the configured registry's latest version. If already current,
+it refreshes instructions in-process. Otherwise it installs the exact version because npm can
+resolve `@latest` differently for a lookup and an install. If the lookup fails, it installs
+`@latest`. The automatic upgrade at startup also uses `@latest` because its daily notice may
+be stale. Both paths ask npm to revalidate cached metadata with `--prefer-online`.
+
+After npm exits successfully, pair reads the installed package version under `npm root --global`.
+It must be newer than the running CLI and match any explicit install target. Only then can the
+installed CLI refresh instructions with `init` or take over a start. This also avoids running
+an unrelated `pair` earlier on PATH.
 
 Channel operations report `EACCES` and `EPERM` with the affected path and the sandbox
 configuration printed by `init`. Either ordinary permissions or sandbox restrictions can

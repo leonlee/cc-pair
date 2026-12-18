@@ -870,8 +870,13 @@ failure names the backup already written.
 <a id="82-upgrade"></a>
 ### 9.2. Upgrade
 
-Run `pair upgrade` in your own terminal; agent sandboxes block the network and global installs. It
-installs the latest release and refreshes this worktree's instructions. Other worktrees refresh
+Run `pair upgrade` in your own terminal. It asks npm for the latest version, installs that
+version and verifies it under `npm root --global` before refreshing this worktree's instructions.
+If the lookup fails, pair tries `@latest` and checks that npm installed a newer version.
+If `pair status` still shows an older CLI, check `which pair` and `npm root --global` in the
+same terminal. Each Node version managed by nvm can have its own global installation.
+
+Other worktrees refresh
 on their next `send`, `wait`, `history` or `clean`. Instruction files are owned by pair and
 overwritten, except files a newer pair wrote. Restart Claude Code and Codex afterwards. To restart
 an auto session in the same conversation, run `pair stop`, then `pair start --resume`
