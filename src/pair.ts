@@ -3361,7 +3361,8 @@ options:
 
 Stop this worktree's auto session (pair start): the author, its managed reviewers, and their tools.
 When pair knows the author's conversation ID, it prints a command that starts the session again in
-this worktree and resumes that conversation; pair start --resume does the same with new options.`,
+this worktree and resumes that conversation; pair start --resume does the same with new options.
+If Codex still has the conversation open elsewhere, close it there before resuming.`,
   send: `usage: pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <FILE|->
 
 Send a message on this worktree's channel. The body is read from FILE, or from stdin with -.

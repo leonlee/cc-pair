@@ -7,6 +7,8 @@ import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { isatty } from "node:tty";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
+import { loadedThreads } from "./daemon.js";
 
 type Agent = "claude" | "codex";
 interface Job {
@@ -428,15 +430,71 @@ export async function autoStatus(stateDir: string, root: string): Promise<string
   }
 }
 
+/** A lock file can outlive its writer. Only report a live daemon session or a Codex process with the file open. */
+async function codexInUse(id: string): Promise<string | undefined> {
+  const thread = id.toLowerCase();
+  try {
+    const loaded = await loadedThreads(undefined, 400);
+    if (loaded.includes(thread)) {
+      return "Codex's shared app-server still has this conversation loaded";
+    }
+  } catch { /* The shared daemon is optional. A separate TUI can own the writer. */ }
+  const lock = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"), "thread-writer-locks", `${thread}.lock`);
+  try {
+    if (lstatSync(lock).isFile()) {
+      const { stdout } = await execFileAsync("lsof", ["-nP", "-w", "-Fpc", "--", lock], { timeout: 800, killSignal: "SIGKILL" });
+      const holder = /^p(\d+)\nccodex(?:$|-)/m.exec(stdout);
+      if (holder) {
+        return `Codex (PID ${holder[1]}) still has this conversation's writer lock file open`;
+      }
+    }
+  } catch { /* No lock, no lsof, or no access. Let Codex decide. */ }
+  return undefined;
+}
+
+/** Give a closing writer a short chance to let go before starting another author on the same thread. */
+async function checkCodexResume(id: string): Promise<void> {
+  const busy = await codexInUse(id);
+  if (!busy) {
+    return;
+  }
+  console.error(`pair: ${busy} (${id}). Waiting briefly for it to close…`);
+  const deadline = performance.now() + 2000;
+  while (true) {
+    await delay(250);
+    const current = await codexInUse(id);
+    if (!current) {
+      return;
+    }
+    if (performance.now() >= deadline) {
+      throw new Error(`${current} (${id}). Close the conversation in the other app or terminal, then retry this command. No author was started.`);
+    }
+  }
+}
+
 /** Stops the owner; with `run`, only that run (an older owner, which doesn't know runs, stops anyway). */
 export async function stopAuto(stateDir: string, root: string, run?: string): Promise<string> {
-  // author.json outlives the run, so reading it after the owner removed auto.json is safe.
-  try { await autoCall(stateDir, { action: "stop", ...(run === undefined ? {} : { run }) }, 40_000); return ["auto mode stopped; managed agent cleanup completed", ...lastAuthor(stateDir, root)].join("\n"); }
-  catch (error) {
-    if (hasCode(error, "ENOENT")) return ["auto mode is not running", ...lastAuthor(stateDir, root)].join("\n");
-    if (hasCode(error, "ECONNREFUSED")) throw new Error(`auto owner is gone; no process was signaled. Inspect and remove stale socket ${autoSocketPath(stateDir)} before restarting.`);
+  let message: string;
+  try {
+    const reply = await autoCall(stateDir, { action: "stop", ...(run === undefined ? {} : { run }) }, 40_000);
+    message = reply.cleanupUnconfirmed
+      ? "auto mode stopped; couldn't confirm all managed process groups exited. Check pair ps"
+      : "auto mode stopped; managed agent cleanup completed";
+  } catch (error) {
+    if (hasCode(error, "ENOENT")) { return ["auto mode is not running", ...lastAuthor(stateDir, root)].join("\n"); }
+    if (hasCode(error, "ECONNREFUSED")) {
+      throw new Error(`auto owner is gone; no process was signaled. Inspect and remove stale socket ${autoSocketPath(stateDir)} before restarting.`);
+    }
     throw error;
   }
+  // The stop client can also check a session started by an older owner.
+  const record = readAuthorRecord(stateDir, root);
+  const busy = record?.backend === "codex" && record.session ? await codexInUse(record.session) : undefined;
+  const lines = [message, ...describeLastAuthor(record)];
+  if (busy) {
+    lines.push(`  warning: ${busy}. Close it in the other app or terminal before resuming.`);
+  }
+  return lines.join("\n");
 }
 
 /** The requested settings, each followed by what the reviewer actually ran with when that differs. */
@@ -1264,7 +1322,10 @@ export function withRecordedSession(author: Agent, args: string[], stateDir: str
 
 /** For pair status and pair stop once the session is gone. */
 function lastAuthor(stateDir: string, root: string): string[] {
-  const record = readAuthorRecord(stateDir, root);
+  return describeLastAuthor(readAuthorRecord(stateDir, root));
+}
+
+function describeLastAuthor(record: AuthorRecord | undefined): string[] {
   if (!record) {
     return [];
   }
@@ -1323,6 +1384,15 @@ export function checkStart(options: StartChoices): void {
   autoSocketPath("", true); // the directory and length checks; the file name is a fixed-length hash
 }
 
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (error) {
+    return !hasCode(error, "ESRCH");
+  }
+}
+
 /** Run outside an agent sandbox: the launcher owns the interactive author and bounded reviewers. */
 export async function startAuto(options: AutoOptions): Promise<number> {
   // pair start ran checkStart before resolving the worktree.
@@ -1332,7 +1402,11 @@ export async function startAuto(options: AutoOptions): Promise<number> {
   // Before the socket, any state and the guardian, so a Ctrl-C while it waits leaves nothing behind: Codex 0.178.0
   // keeps a resumed conversation's saved roots, the channel among them when pair started it, and stops on an
   // --add-dir it can't confirm there.
-  const savedRoots = options.author === "codex" && options.session.kind === "resume" && await keepsSavedRoots(paths.codex!);
+  let savedRoots = false;
+  if (options.author === "codex" && options.session.kind === "resume") {
+    savedRoots = await keepsSavedRoots(paths.codex!);
+    await checkCodexResume(options.session.id);
+  }
   const { authorName, reviewerName } = options;
   const run = randomUUID();
   const path = autoSocketPath(options.stateDir, true);
@@ -1363,6 +1437,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     catch { throw new Error("--serve-worktrees needs a git repository: it serves that repository's other worktrees"); }
   }
   const jobs = new Map<string, { pid: number; group: boolean }>();
+  const closingGroups = new Set<number>();
   const runDir = join(options.stateDir, `auto-${run}`);
   let logBytes = 0;
   // After startup, the log and state file are diagnostics. A failed write is reported in the live
@@ -1426,10 +1501,20 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     stopping = (async () => {
       state.phase = "stopping";
       update();
+      for (const job of jobs.values()) { closingGroups.add(job.pid); }
       sendGuardian({ type: "shutdown" });
       const timer = setTimeout(() => { forceJobs(); guardian?.kill("SIGKILL"); }, options.graceMs + 5000);
       await guardianDone;
       clearTimeout(timer);
+      // SIGKILL delivery isn't an exit acknowledgement. Check only groups from this guardian,
+      // never signal them again, and leave time for the stop reply even with --grace 30.
+      for (let attempt = 0; closingGroups.size; attempt++) {
+        for (const pid of closingGroups) {
+          if (!groupAlive(pid)) { closingGroups.delete(pid); }
+        }
+        if (!closingGroups.size || attempt === 10) { break; }
+        await delay(50);
+      }
       settleAll(new Error("auto mode stopped; review request remains on disk"));
     })();
     return stopping;
@@ -1929,7 +2014,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
         const stopped = shutdown(); // marks the start as stopping before the turn's end can launch the author
         await turnDone;
         await stopped;
-        return { ok: true };
+        return { ok: true, cleanupUnconfirmed: closingGroups.size > 0 };
       }
       if (request.action === "reviewer") return { message: configure(request) };
       if (request.action === "review") {
@@ -1986,6 +2071,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
         confirming.get(event.socket)?.();
       } else if (event.type === "spawned") {
         jobs.set(event.id, { pid: event.pid, group: true });
+        if (stopping) { closingGroups.add(event.pid); }
         const entry = running.get(event.id);
         if (entry) { entry.pid = event.pid; publish(); }
       } else if (event.type === "output") {
@@ -2251,11 +2337,6 @@ export async function runGuardian(): Promise<void> {
       try { process.kill(-child.pid, name); }
       catch (error) { if (!hasCode(error, "ESRCH")) reason = errorMessage(error); }
     };
-    const groupAlive = () => {
-      if (!child.pid) return false;
-      try { process.kill(-child.pid, 0); return true; }
-      catch (error) { return !hasCode(error, "ESRCH"); }
-    };
     const finish = () => {
       if (finished) return;
       finished = true;
@@ -2291,8 +2372,8 @@ export async function runGuardian(): Promise<void> {
     });
     child.once("close", () => {
       closed = true;
-      if (!child.pid || !groupAlive()) finish();
-      else if (escalated) finish();
+      if (!child.pid || !groupAlive(child.pid)) { finish(); }
+      else if (escalated) { finish(); }
     });
     for (const stream of ["stdout", "stderr"] as const) {
       child[stream]?.on("data", (chunk: Buffer) => send({ type: "output", id: job.id, stream, text: chunk.toString("utf8") }));
