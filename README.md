@@ -34,8 +34,8 @@ For Claude as author, start with `pair start claude`. On Windows, use
 **[cc-pair best practices](docs/best-practices.md)** walks through a change from the first
 request to merge, with prompts, review diagrams and examples for parallel worktrees.
 
-This README tracks the main branch. Check [Unreleased](CHANGELOG.md#unreleased) for changes
-since the latest npm release, including author handoff and `pair brief`.
+Author handoff and `pair brief` require pair 0.13.0 or later. See the [changelog](CHANGELOG.md)
+for changes by version.
 
 ## Features
 
@@ -816,7 +816,7 @@ who runs a manual `pair wait` there, and the auto session:
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.12.0
+version: claude-codex-pair 0.13.0
 claude-to-codex: brainstorm awaiting-review (round 1, codex's turn)
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -824,7 +824,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.12.0
+auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.13.0
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   reviewer for thread 2026-11-06T05-19-31-945Z-da0bac: model gpt-6.1-sol · effort high

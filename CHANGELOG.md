@@ -1,27 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.13.0 (2026-12-18)
 
-- Changing the author: when another author worked last in a worktree, `pair start` shows it, whether
-  the checkout changed since it ended, and the open threads, and asks `Continue this task? [Y/n/r]`.
-  `Y` reuses a saved handoff or asks the source conversation for one in a single headless turn.
-  Claude runs without tools or session persistence. Codex uses a read-only, ephemeral fork.
-  Pair shows the note and reports token usage when available. Ctrl-C skips the turn. If the turn
-  fails or times out after five minutes, pair falls back to the records without retrying. `r`
-  continues from pair's records: the transcript, the checkout and the threads. `--handoff turn|records`
-  answers the question without a terminal. The new author gets the note, the transcript's path and
-  what to do with each open thread; an open thread in its own lane is the one it continues.
-- `pair brief`: each launch message now tells the author to run it first. It reports the author's
-  conversation, so pair knows a new Codex conversation before its first review request, and prints
-  this launch's instructions.
-- `author.json` records which run last worked (a managed send, or a checkout that changed from launch
-  to exit), so a failed launch or a talk-only run no longer hides it.
-- On author exit, pair prints the last session ID and restart command when the ID is known,
-  even after a normal exit.
-- Resuming a Codex author works again with Codex 0.178.0, which stops with "Cannot confirm --add-dir
-  in the current workspace before resuming". With that version or later, pair doesn't pass
-  `--add-dir` when it resumes a Codex author. That Codex keeps the conversation's saved workspace
-  roots, which include the channel for any conversation pair started.
+- Continue a task in another author conversation in the same worktree. When a handoff is
+  available, `pair start` shows the source, checkout changes and open threads. Choose `Y` to
+  reuse a saved note or ask the previous author for one, `r` to use existing records only, or
+  `n` to skip the handoff. Without a transcript, pair offers the records only. Use
+  `--handoff turn` or `--handoff records` to choose in advance. With `-y` or without a terminal,
+  pair skips the handoff unless you specify `--handoff`.
+- Generating a handoff note takes one visible turn. Claude runs without tools or session
+  persistence. Codex uses a read-only, ephemeral fork. Pair shows the note and reports token
+  usage when available. Press Ctrl-C to skip the turn. If it fails or reaches the five-minute
+  limit, pair continues from the records without retrying.
+- The author runs `pair brief` at launch to report its conversation ID and receive instructions,
+  including any handoff and the next action for each open thread. An idle launch no longer hides
+  the last run that worked. Resuming a conversation that already received the same handoff skips
+  the question. On exit, pair prints the restart command when the session ID is known.
+- Fix Codex author resume on Codex 0.178.0 and later. Pair omits `--add-dir` on resume because
+  Codex keeps the conversation's saved workspace roots. Start a new conversation if you need
+  different channel permissions, for example when adding `--serve-worktrees`.
+- New best practices guides in English and Chinese cover review workflows, reusable prompts,
+  test evidence, parallel worktrees and pre-merge checks.
 
 ## 0.12.0 (2026-12-10)
 

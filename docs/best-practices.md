@@ -2,6 +2,8 @@
 
 English | [中文](best-practices.zh-CN.md) · [Command reference](../README.md#8-commands)
 
+This guide assumes cc-pair 0.13.0 or later. See the [changelog](../CHANGELOG.md) for details.
+
 Start with the smallest workflow that addresses the risk. A pagination bug with a failing test
 can go straight to a fix. An upload that might create two files after a timeout needs a decision
 about what a retry means before anyone writes code.
@@ -184,8 +186,7 @@ At the handoff prompt, choose **Y** for a saved note or one visible, token-consu
 **r** for records only, or **n** to skip the handoff. Without a transcript, choose between
 using the available records and skipping the handoff. Check the new author's summary of
 completed and pending operations before repeating a push or merge. See [handoff](../README.md#36-changing-the-author)
-and [Codex resume limits](../README.md#33-author-conversations). Check `pair help start` for
-`--handoff` if your installed release predates the main branch.
+and [Codex resume limits](../README.md#33-author-conversations).
 
 ## Parallel work
 
