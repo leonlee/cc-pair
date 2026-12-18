@@ -2,13 +2,39 @@
 
 English | [中文](README.zh-CN.md)
 
-**Abstract.** `pair` lets Claude Code and Codex review each other's work, or their own: Claude can
-review Claude, and Codex can review Codex. One agent authors a change, the other reviews it, and they
-exchange messages through files in a shared directory. Roles are symmetric. In auto mode,
-`pair start` opens the author and runs a reviewer for each round. In manual mode, you run both
-agents yourself.
+Choose one agent to write a change and another to review it. You work with the author in a
+single terminal. Claude Code and Codex can review each other, or you can use the same CLI for both
+roles. The agents exchange messages through files in a shared directory.
 
-Features:
+## Your first review
+
+On macOS or Linux, install Node.js 22 or later, sign in to both CLIs, and run these commands
+in your repository from a regular terminal:
+
+```sh
+npm install -g claude-codex-pair
+pair start codex
+```
+
+Check the worktree and roles, then press Enter at `Start? [Y/n]`. Pair sets up any missing
+instructions and opens Codex. Give it a task, for example:
+
+> Fix the page count when the last page is only partly full. Add a regression test, run the
+> checks with `pair test`, and ask Claude to review the fix with the test evidence.
+
+Pair starts Claude for each review round and returns the verdict directly to Codex. If Claude
+requests changes, Codex checks each finding and replies. You can follow the round with
+`pair status` in a second terminal in the same worktree or find the finished thread with
+`pair history`.
+Approval ends the review. You decide when to merge.
+
+For Claude as author, start with `pair start claude`. On Windows, use
+[manual mode](#5-manual-mode). For a larger feature, see the [workflow examples](#6-workflows).
+
+This README tracks the main branch. Check [Unreleased](CHANGELOG.md#unreleased) for changes
+since the latest npm release, including author handoff and `pair brief`.
+
+## Features
 
 - **Two modes.** Auto mode runs the author and starts the reviewer for each round, returning the
   review inline ([Auto mode](#3-auto-mode)). In manual mode you run both agents, and an MCP server
@@ -29,6 +55,8 @@ Features:
   restart ([Changing the reviewer](#35-changing-the-reviewer)).
 - **Worktrees.** One channel per worktree, so pairs run side by side; `pair start --worktree`
   creates or reuses one ([Worktrees](#7-worktrees)).
+- **Author handoff.** Continue a task in another conversation with a handoff note or just the
+  existing records ([Changing the author](#36-changing-the-author)).
 - **Recovery.** Resumable author conversations, failed rounds that keep the request on disk for a
   retry, history, and reset ([Author conversations](#33-author-conversations),
   [Maintenance](#9-maintenance)).
@@ -37,21 +65,6 @@ Features:
   ([Security considerations](#11-security-considerations)).
 - **Small.** One Node CLI with no runtime dependencies; the agents learn it from a Claude skill and
   an `AGENTS.md` section, and you ask in your own words.
-
-A review thread, as it looks in manual mode (in auto mode, pair starts the reviewer for each round):
-
-```
-terminal A: claude                         terminal B: codex ("be my reviewer")
-  finish task
-  pair send request ──▶ ~/.pair/<repo>-<hash>/claude-to-codex/<thread>/001-request.md
-  pair wait  ⏳                              pair wait ◀── picks it up
-                    002-review.md ◀── pair send review --verdict changes
-  verify findings, fix
-  pair send response ──▶ 003-response.md
-  pair wait  ⏳                              pair wait ◀── re-checks fixes
-                    004-review.md ◀── pair send review --verdict approve
-  done ✓
-```
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as described in RFC 2119.
 [DESIGN.md](DESIGN.md) specifies the protocol, storage layout, supervision and known limits.
@@ -82,8 +95,12 @@ npm install -g claude-codex-pair     # Node 22 or later; installs the `pair` com
 
 From source: clone the repository and run `npm install && npm link`.
 
-Both agents' sandboxes MUST be able to write the channel root. `pair init` prints these snippets
-with your actual path; for the default root they are:
+In [auto mode](#3-auto-mode), `pair start` handles channel access for new sessions. See
+[Author conversations](#33-author-conversations) for the limits on resuming Codex.
+
+In [manual mode](#5-manual-mode), both agents MUST be able to write their worktree's channel.
+Run `pair init` in that worktree. It prints these snippets with your actual path. For the default
+root they are:
 
 ```toml
 # ~/.codex/config.toml
@@ -96,10 +113,8 @@ writable_roots = ["/Users/you/.pair"]
 "sandbox": { "filesystem": { "allowWrite": ["~/.pair"] } }
 ```
 
-Auto mode needs neither: `pair start` grants each session its own channel (see
-[Security considerations](#11-security-considerations)). The grant above covers every repository's
-channel, so an agent working in one repository could also write another's; to prevent that, grant
-each manual session only its channel, the path `pair init` prints.
+These settings cover every repository's channel. To limit access, grant each manual session
+only its worktree's channel, using the path `pair init` prints.
 
 The Codex desktop app gives each session its own sandbox and may not apply `writable_roots`. There,
 approve Codex's requests to run pair commands outside the sandbox, or, if the app lets you, give the
@@ -108,8 +123,7 @@ session write access to the channel root.
 The agents learn pair from instructions in the worktree: `.claude/skills/pair/SKILL.md` for
 Claude Code and a marked section of `AGENTS.md` for Codex. Claude Code also reads `AGENTS.md`; the
 section tells any agent other than Codex to ignore it. `pair start` writes them where the session
-runs if they are missing. For manual mode, run `pair init` once in each worktree. Restart agent
-sessions that were open before setup.
+runs if they are missing. Restart agent sessions that were open before setup.
 
 <a id="5-auto-mode"></a>
 ## 3. Auto mode
@@ -128,7 +142,8 @@ The first word is the author's CLI, the second the reviewer's (default: the othe
 participants are in [Participants](#4-participants). `pair start --as claude` and `--as codex` work
 as before 0.10.
 
-In a terminal, `pair start` without a CLI asks instead. The questions are:
+In a terminal, `pair start` guides you through the choices unless you specify the author CLI
+directly, through `--as` or through `PAIR_AGENT`. The questions are:
 
 1. whether to resume the conversation pair recorded for this checkout, asked first and only when
    there is one; Enter resumes it. Resuming reuses that session's settings, such as its CLIs and
@@ -163,11 +178,14 @@ session will run, the author's conversation, the reviewer's settings, and whethe
 pair: start auto mode in /Users/you/your-repo-feat (new worktree, branch feat); pair init runs there if its branch lacks the instructions
 pair:   author claude · session 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (new)
 pair:   reviewer codex · model CLI default · effort CLI default
+pair:   review time limit 1800s per round · reviewer launches no limit
 Start? [Y/n]
 ```
 
-In a terminal it waits for Enter; anything else, Ctrl-C or end of input cancels, and nothing is
-started. `-y` starts without waiting.
+If an earlier task is available, pair asks [whether to continue it](#36-changing-the-author)
+before the final confirmation. At `Start? [Y/n]`, Enter, `y` or `yes` starts the session.
+Any other answer, Ctrl-C or end of input cancels. `-y` skips both questions and starts without
+a handoff unless you specify `--handoff`.
 
 <a id="51-options"></a>
 ### 3.1. Options
@@ -186,7 +204,7 @@ Advanced options:
 | Option | Default | Meaning |
 |---|---|---|
 | `-y`, `--yes` | wait for Enter | Start without waiting for Enter |
-| `--handoff turn\|records` | ask in a terminal; else don't continue | Continue the last author's task: `turn` first asks its conversation for a handoff note, `records` doesn't ([Changing the author](#36-changing-the-author)) |
+| `--handoff turn\|records` | ask in a terminal; else don't continue | Continue the last author's task: `turn` reuses or requests a note, `records` uses existing records only ([Changing the author](#36-changing-the-author)) |
 | `--reviewer-args="ARGS"` | none | More reviewer options, space-separated ([Forwarded arguments](#32-forwarded-arguments)) |
 | `--serve-worktrees` | off | Also review subagents' own worktrees of this repository ([Parallel work](#63-parallel-work)) |
 | `--reviewers N` | 1 (max 8) | Review rounds at once, across all served worktrees; needs `--serve-worktrees` |
@@ -232,7 +250,10 @@ excludes everything that changes its tools, permissions or sandbox
 
 ### 3.3. Author conversations
 
-`pair start` opens a new author conversation unless told otherwise:
+Choose **resume** to reopen a conversation in the same CLI. Choose a
+[**handoff**](#36-changing-the-author) to give a different conversation the task.
+In a terminal, the easiest way to resume with the saved settings is to run `pair start`
+and accept the recorded conversation and reviewer.
 
 | To continue | Claude author | Codex author |
 |---|---|---|
@@ -246,12 +267,12 @@ Codex is resumed by ID only, with `resume` as the first author argument. `--cont
 newest conversation in the worktree the session runs in, not where you typed the command.
 `--continue` and `--resume` cannot be combined.
 
-Codex 0.178.0 and later resume a conversation with the workspace roots it saved, and stop on an
-`--add-dir` they can't confirm among them. So for those versions pair doesn't pass `--add-dir` for the
-channel when it resumes a Codex author. A conversation pair started has the channel among its roots. A
-Codex conversation started outside pair doesn't, so its `pair send` fails with the sandbox setting to
-add. So does one started without `--serve-worktrees` and resumed with it, for its subagents'
-channels.
+When pair detects Codex 0.178.0 or later, it omits `--add-dir` on author resume. Codex reuses
+the conversation's saved workspace roots. A conversation started outside pair may lack write
+access to the channel. Adding `--serve-worktrees` on resume may likewise leave subagents unable
+to write their channels. Start a new conversation with the required options to get new grants.
+Resuming without `--serve-worktrees` also leaves the original grant in place
+([Channel access](#11-security-considerations)).
 
 Pair records the author's conversation ID for the worktree. It knows the ID at launch for a new
 Claude conversation (pair picks it) and for a resume by ID. Otherwise, for a new Codex conversation,
@@ -259,8 +280,8 @@ Claude conversation (pair picks it) and for a resume by ID. Otherwise, for a new
 and pair learns its ID from `pair brief`, which each launch message tells the author to run first,
 or else from its first review request. Until then, `pair status` shows it as unknown.
 
-`pair status` and `pair stop` show the last recorded ID and a command that starts the session again
-in its worktree and resumes it, for example
+When the author exits, pair prints the last session ID and a restart command if the ID is
+known. You can also find them with `pair stop` or, once stopped, `pair status`. For example,
 `cd /path/to/worktree && pair start claude -- --resume <id>`. You can change its options
 before running it.
 
@@ -291,12 +312,12 @@ pair stop      # stop the author, its reviewers and their tools
 
 - At most one launcher owns a worktree. A registered manual Codex session blocks `pair start`
   until `pair unregister --as NAME`.
-- A reviewer that fails to start, ends without a verdict or times out keeps the request, and the
-  error includes the reviewer's own message. The author retries the round with
-  `pair wait --as <author>`, with the same reviewer settings; to change them first, see
-  [Changing the reviewer](#35-changing-the-reviewer). When the reviewer's own message shows a retry
-  won't help (its provider refused the content, it isn't signed in, or its account is used up), the
-  error says so, and the author asks you instead of spending another launch.
+- If the reviewer fails to start, exits without a verdict or times out, pair keeps the request
+  on disk. The author shows you the error and normally retries once with `pair wait --as <author>`
+  using the same settings. To change them first, see [Changing the reviewer](#35-changing-the-reviewer).
+  If the error says a retry is unlikely to help (for example, the reviewer is signed out or out
+  of quota), the author asks you before retrying. If the same failure recurs, the author stops
+  and asks you how to proceed.
 - `pair status` shows the round running and the last one finished, with its verdict or failure and
   the tokens its reviewer used, read from the reviewer CLI's own session file (not for a Claude
   round that compacted: Claude doesn't record the summarizing call). Set `PAIR_BELL=1` before `pair
@@ -372,38 +393,47 @@ Continue this task? [Y/n/r]
   n: start without continuing
 ```
 
-- **Y** runs one headless turn on the last author's conversation, asking it for a handoff note: the
-  goal, decisions, what is done and what isn't, checks, open threads, operations in flight, and the
-  next action. Claude runs it with no tools and saves nothing (`--no-session-persistence`); Codex
-  runs it as a read-only fork that isn't saved (`exec fork --ephemeral`). The conversation it asks is
-  left as it was. The turn reads that conversation's whole context, so it costs tokens: pair says
-  so before it runs, shows the note, and prints the tokens it used, also when it fails. Ctrl-C skips
-  it. A failed turn (a used-up account, not signed in, a timeout) isn't retried: pair prints the
-  error and continues from its records. The note is saved, so a start whose author fails to launch
-  doesn't pay again: the next start from the same author reuses it.
-- **r** continues from pair's records only: the last author's transcript, the checkout and the
-  threads, which the new author reads itself.
-- **n**, or `-y` without `--handoff`, starts without continuing. Without a terminal,
-  `--handoff turn` or `--handoff records` answers the question.
+- **Y** reuses a saved note for the same source run and conversation. Otherwise, after you
+  confirm startup, pair asks the previous author for a note covering the goal, decisions,
+  progress, checks, open threads, operations in flight and next step. This single headless turn
+  reads the conversation's context and costs tokens. Pair announces the turn and displays the
+  resulting note. Even if the turn fails, pair reports token usage or says it is unknown.
+  Claude runs without tools or session persistence. Codex uses an ephemeral, read-only fork.
+  Ctrl-C during the turn skips it. If it fails or reaches its five-minute limit, pair continues
+  from the records without retrying.
+- **r** continues from the transcript, checkout and threads without a handoff turn.
+- **n** starts without continuing. This is also the default with `-y` or without a terminal.
 
-The new author's first command, `pair brief`, gives it the note (if any), the transcript's path,
-the open threads and what to do with each, and tells it to check them against the checkout, tell
-you the goal, the current state and the next action, and continue. An open thread in its own lane
+If the transcript is missing, the prompt becomes `Continue this task from pair's records? [Y/n]`.
+Enter uses the available records without asking the previous author for a note.
+
+You can choose the handoff at startup, even with the same CLI in a new conversation:
+
+```sh
+pair start claude --handoff records   # use the available records only
+pair start claude --handoff turn      # reuse a saved note or request one
+```
+
+These are alternatives. Both skip the handoff question and still ask `Start?` in a terminal
+unless you add `-y`. Both fail with `nothing to continue` if there is no eligible source.
+
+The new author runs `pair brief` first. It receives the note, available transcript paths and
+instructions for each open thread. It checks these against the checkout and reports the goal,
+current state and next action before continuing. An open thread in its own lane
 (`<author>-to-<reviewer>`) blocks a new request, so it continues that thread: `pair send response`,
 or `pair wait` to retry a review. The next round starts a reviewer conversation of the new
 reviewer's CLI, which reads the thread so far. Other lanes' threads are references.
 
 The last author that worked is the latest one that sent a review request or response, or whose
 checkout changed from its launch to its exit. A launch that failed or only ran `pair brief` doesn't
-replace it. When nothing has worked yet, the last author with a transcript is used, such as one
-that only discussed the task with you. A later conversation with a transcript that pair didn't see
-work (it only talked, or was killed) is named too. Returning to a conversation by resuming it (`pair start codex -- resume <id>`)
-continues from whatever worked since. Resuming the last author's own conversation asks nothing, and
-neither does resuming one that already continued its task (`pair start codex --resume` after a
-switch).
+replace it. If no run qualifies, pair uses the latest conversation with a transcript, or the
+current record if no transcript is available. If pair also lists a `later run`, it found a more recent
+transcript but saw no work in that run. Resuming the source conversation by ID skips the handoff
+question. So does resuming a conversation that already received that source's task through
+`pair brief`.
 
 The turn runs like any session of that CLI: hooks, MCP servers and other integrations that you or
-your organization configured for it still apply. pair turns off only the tools and saving.
+your organization configured for it still apply. Hooks can still change files in the checkout.
 
 ## 4. Participants
 
@@ -516,20 +546,30 @@ it is pending, the server runs `codex queue` with a fixed note that never contai
 <a id="5-workflows"></a>
 ## 6. Workflows
 
-Ask the author in your own words; it runs the pair commands. In Claude Code, `/pair <request>`
-loads pair's instructions explicitly; Codex always has them in `AGENTS.md`. The examples name codex
-as the reviewer; with a Codex author, say claude, or use your partner's name. Every workflow works in
-both modes.
+Ask the author in your own words. In Claude Code, `/pair <request>` explicitly loads the skill.
+Codex reads `AGENTS.md`. These examples apply to both [auto](#3-auto-mode) and
+[manual](#5-manual-mode) modes.
 
-| Ask the author | The reviewer | The thread ends |
+| Starting point | What to ask for | When to move on |
 |---|---|---|
-| "ask codex for a review" | reports findings with severity: `approve` or `changes` | approved, or escalated after `PAIR_MAX_ROUNDS` rounds |
-| "ask codex to review the plan in docs/plan.md" | checks the document: `approve` or `changes` | the same |
-| "brainstorm with codex how to …" | adds options and questions: `continue` or `complete` | completed, at the latest on the last turn |
-| "use a subagent per PR, each in its own worktree" (session started with `--serve-worktrees`) | reviews each subagent's worktree, up to `--reviewers N` at once | per subagent, as for a review |
+| A reproducible bug | Fix it, add a regression test and request a [code review with evidence](#64-test-evidence). | The reviewer approves the fix. |
+| A feature with clear requirements | Write a [spec](#61-spec-review), have it reviewed, then implement it. | The spec and implementation each have their own approval. |
+| An open design question | [Brainstorm](#62-brainstorms) first. Ask for independent options and trade-offs. | The discussion ends with `complete`. Decide any open questions before writing the spec. |
 
-For a larger change, chain them: brainstorm the approach, write a plan and have it reviewed, then
-implement it and cite the spec review in the code review.
+For example, give the author this request for a larger change:
+
+> We need to retry interrupted uploads without duplicating files. Brainstorm options with your
+> partner and bring me any decisions about user-visible behavior. Write the agreed design and
+> acceptance criteria in `docs/upload-retry.md`. Get the plan reviewed before coding. Then implement
+> it, run the checks with `pair test` and request a separate code review citing the approved
+> plan and attaching the test evidence.
+
+During a review, keep the checkout stable. On `changes`, the author checks each finding, fixes
+it, rejects it with a reason or explains why it was deferred and where it is tracked.
+After edits, rerun the relevant checks before sending fresh evidence. Reviewers approve when
+no high or medium findings remain.
+If the final round still returns `changes`, pair escalates the thread to you. The default is
+three rounds per thread. Use `pair history`, then `pair history <id>` to read the exchange.
 
 <a id="51-spec-review"></a>
 ### 6.1. Spec review
@@ -749,16 +789,16 @@ pair start [AUTHOR_CLI [REVIEWER_CLI]] [--as NAME] [--reviewer NAME] [options] [
 pair stop
 pair brief                   # the auto author's first command: its instructions for this launch
 pair reviewer [--reviewer-model MODEL|default] [--reviewer-effort LEVEL|default] [--thread current|ID]
-pair reviewer --timeout SECONDS
+pair reviewer [--timeout SECONDS] [--max-reviews N]
 pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evidence] [--verdict VERDICT] <file|->
                              # approve|changes, or continue|complete in a brainstorm
 pair test <command>          # run a check and record its result for send --evidence
 pair wait --as NAME [--timeout seconds]   # default 540; prints "no message … yet"
-pair status
+pair status [--json]
 pair history [thread-id]     # finished threads in this repository's worktrees, or one by any part of its id
 pair clean --keep N          # delete all but the N newest finished threads
 pair reset [--as NAME] [--dry-run]
-pair init | uninit | upgrade
+pair init | uninit [--purge] | upgrade
 pair prune [PATTERN...] [--dry-run] [--yes]   # delete the channels of worktrees that no longer exist
 pair register | unregister [--as NAME]   # run by Codex: let pair_listen notify this session
 pair mcp                     # MCP server for Codex (manual mode)
@@ -784,7 +824,10 @@ waiting: nobody
 auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.12.0
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
-  reviewer for thread 2026-11-06T05-19-31-945Z-da0bac: model CLI default (ran gpt-6.1-sol) · effort CLI default (ran xhigh)
+  reviewer for thread 2026-11-06T05-19-31-945Z-da0bac: model gpt-6.1-sol · effort high
+  review time limit: 1800s per round, not counting sleep
+  reviewer launches this run: 1, no limit
+  round running: thread 2026-11-06T05-19-31-945Z-da0bac · launched 14:55:32, 12s ago
   serves subagent worktrees · reviewers 2 · running 1 · queued 0
   running: /Users/you/your-repo (thread 2026-11-06T05-19-31-945Z-da0bac, pid 41907)
   reviewer pid: 41907
@@ -917,13 +960,14 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
 - **Claude author socket.** Pair grants a Claude author only this session's control socket, through
   `--settings`; your settings files are unchanged. If managed policy denies it, the request fails
   with the required setting named and stays on disk.
-- **Channel access.** In auto mode each agent may write only its own channel: a Claude author or
-  reviewer through `--settings` (`sandbox.filesystem.allowWrite`), a Codex author or reviewer
-  through `--add-dir`, or, for a Codex 0.178.0 author it resumes, through the roots its conversation
-  saved when pair started it. Those saved roots aren't narrowed on resume: a Codex 0.178.0
-  conversation started with `--serve-worktrees` keeps pair's home writable when resumed without it. With `--serve-worktrees` the author's grant is pair's home, since its
-  subagents write their worktrees' channels there. A user-wide grant to all of pair's home, which
-  manual mode needs, would widen this again; auto mode doesn't need it.
+- **Channel access.** Auto mode grants write access to the worktree's channel through
+  `--settings` (`sandbox.filesystem.allowWrite`) for Claude and `--add-dir` for Codex.
+  With `--serve-worktrees`, the author gets access to all of pair's home so subagents can write
+  their channels. The user-wide grant in the manual setup example covers every repository's
+  channel.
+  When resuming a Codex author on 0.178.0 or later, pair relies on the conversation's saved
+  roots. A conversation started with `--serve-worktrees` keeps pair's home writable even if
+  you omit the flag on resume.
 - **Terminal output.** `pair wait`, `pair history` and `pair status` show agent-written control
   characters escaped when they print to a terminal, so a message can't drive the terminal; so do
   pair's errors and warnings on a terminal's stderr, which can quote channel data. Piped output,
