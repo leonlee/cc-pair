@@ -1,11 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.13.1 (2026-12-18)
 
-- Fix `pair upgrade` reporting success when npm reinstalled a cached older release. It requests
-  the version returned by `npm view` and checks the installed version before refreshing the
-  worktree or reporting success. If the lookup fails, it tries `@latest` and verifies that the
-  installed version is newer.
+- Fix `pair upgrade` reporting success when npm reinstalled a cached older release. Pair now
+  requests the version returned by `npm view` and verifies the installed version before
+  refreshing the worktree or reporting success. If the lookup fails, it tries `@latest` and
+  verifies that the installed version is newer.
+- Both `pair upgrade` and `PAIR_AUTO_UPGRADE=1` now ask npm to revalidate cached metadata
+  with `--prefer-online` during installation.
+
+If an older CLI keeps reporting the same upgrade, run
+`npm install --global --prefer-online claude-codex-pair@0.13.1` in your terminal.
+Check the version with `pair status`, then restart Claude Code and Codex.
 
 ## 0.13.0 (2026-12-18)
 

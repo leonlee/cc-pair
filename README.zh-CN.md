@@ -392,7 +392,7 @@ pair help [command]
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.13.0
+version: claude-codex-pair 0.13.1
 claude-to-codex: idle
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -400,7 +400,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.13.0
+auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.13.1
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   review time limit: 1800s per round, not counting sleep
@@ -427,7 +427,7 @@ pair reset --as claude    # 只重置 claude 发起的方向
 
 ### 9.2. 升级
 
-在你自己的终端里运行 `pair upgrade`。它会查询 npm 上的最新版本，按版本号安装，在 `npm root --global` 下核对安装结果后再刷新当前 worktree 的说明文件。查询失败时，pair 会尝试安装 `@latest` 并确认安装的版本比当前版本新。之后重启 Claude Code 和 Codex。
+在你自己的终端里运行 `pair upgrade`，因为 agent 的沙箱可能会限制联网或全局安装。pair 会查询 npm 上的最新版本，按版本号安装，在 `npm root --global` 下核对安装结果后再刷新当前 worktree 的说明文件。查询失败时，pair 会尝试安装 `@latest` 并确认安装的版本比当前版本新。之后重启 Claude Code 和 Codex。
 
 如果 `pair status` 仍显示旧版 CLI，在同一个终端里检查 `which pair` 和 `npm root --global`。用 nvm 管理的不同 Node 版本可以各有一份全局安装。
 

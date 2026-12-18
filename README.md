@@ -816,7 +816,7 @@ who runs a manual `pair wait` there, and the auto session:
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.13.0
+version: claude-codex-pair 0.13.1
 claude-to-codex: brainstorm awaiting-review (round 1, codex's turn)
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -824,7 +824,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.13.0
+auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.13.1
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   reviewer for thread 2026-11-06T05-19-31-945Z-da0bac: model gpt-6.1-sol · effort high
@@ -870,15 +870,15 @@ failure names the backup already written.
 <a id="82-upgrade"></a>
 ### 9.2. Upgrade
 
-Run `pair upgrade` in your own terminal. It asks npm for the latest version, installs that
-version and verifies it under `npm root --global` before refreshing this worktree's instructions.
+Run `pair upgrade` in your own terminal. Agent sandboxes can block network access or global
+installs. Pair asks npm for the latest version, installs that version and verifies it under
+`npm root --global` before refreshing this worktree's instructions.
 If the lookup fails, pair tries `@latest` and checks that npm installed a newer version.
 If `pair status` still shows an older CLI, check `which pair` and `npm root --global` in the
 same terminal. Each Node version managed by nvm can have its own global installation.
 
-Other worktrees refresh
-on their next `send`, `wait`, `history` or `clean`. Instruction files are owned by pair and
-overwritten, except files a newer pair wrote. Restart Claude Code and Codex afterwards. To restart
+Other worktrees refresh on their next `send`, `wait`, `history` or `clean`. Pair overwrites its
+instruction files unless a newer version wrote them. Restart Claude Code and Codex afterwards. To restart
 an auto session in the same conversation, run `pair stop`, then `pair start --resume`
 ([Author conversations](#33-author-conversations)).
 
