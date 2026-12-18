@@ -278,10 +278,14 @@ Resuming without `--serve-worktrees` also leaves the original grant in place
 ([Channel access](#11-security-considerations)).
 
 Pair records the author's conversation ID for the worktree. It knows the ID at launch for a new
-Claude conversation (pair picks it) and for a resume by ID. Otherwise, for a new Codex conversation,
-`--continue`, `--fork-session`, or a resume by name or search term, the CLI picks the conversation
-and pair learns its ID from `pair brief`, which each launch message tells the author to run first,
-or else from its first review request. Until then, `pair status` shows it as unknown.
+Claude conversation (pair picks it) and for a resume by ID. When the CLI picks the conversation,
+`pair status` shows it as unknown until the author reports it. Both `pair brief` and a review
+request report the current ID.
+
+For a Claude author, pair also adds a [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)
+for this launch only. After `/clear` or `/resume`, it updates the ID even if you exit without
+requesting a review. Changing reviewer settings keeps that ID. If hooks are disabled or the
+record is stale, use `pair start claude -- --resume <id>` with the ID Claude printed on exit.
 
 When the author exits, pair prints the last session ID and a restart command if the ID is
 known. You can also find them with `pair stop` or, once stopped, `pair status`. For example,
@@ -824,6 +828,8 @@ who runs a manual `pair wait` there, and the auto session:
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
 version: claude-codex-pair 0.13.2
+cli: /Users/you/.nvm/versions/node/v22.17.0/lib/node_modules/claude-codex-pair/dist/pair.js
+node: v22.17.0 (/Users/you/.nvm/versions/node/v22.17.0/bin/node)
 claude-to-codex: brainstorm awaiting-review (round 1, codex's turn)
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -844,9 +850,12 @@ auto mode: claude author, codex reviewer · reviewing · owner 41820 · pair 0.1
   log: /Users/you/.local/state/pair/your-repo-12345678/auto.log
 ```
 
+The first few lines identify the CLI and Node running `status`. In `--json`, look for
+`version`, `cliPath`, `nodeVersion` and `nodePath`. The `auto mode` line shows the version
+that started the session. It can still be older after an upgrade.
+
 Instruction states are `current`, `stale`, `missing`, `unreadable`, or `newer` (written by a newer
-pair; run `pair upgrade`). Run `pair init` for `missing` or `stale`, then reload the agents. `status`
-and `init` also report a newer npm release, checked at most daily.
+pair; run `pair upgrade`). Run `pair init` for `missing` or `stale`, then reload the agents.
 
 A channel access failure (`EACCES`, `EPERM`) names the path and prints the sandbox snippets for it.
 
@@ -881,20 +890,26 @@ Run `pair upgrade` in your own terminal. Agent sandboxes can block network acces
 installs. Pair asks npm for the latest version, installs that version and verifies it under
 `npm root --global` before refreshing this worktree's instructions.
 If the lookup fails, pair tries `@latest` and checks that npm installed a newer version.
-If `pair status` still shows an older CLI, check `which pair` and `npm root --global` in the
-same terminal. Each Node version managed by nvm can have its own global installation.
+Both a verified install and an already-current result refresh the update cache.
+If `pair status` still shows an older CLI, compare its `cli` and `node` paths with `which pair`
+and `npm root --global` in the same terminal. Each Node version managed by nvm can have
+its own global installation.
 
 Other worktrees refresh on their next `send`, `wait`, `history` or `clean`. Pair overwrites its
 instruction files unless a newer version wrote them. Restart Claude Code and Codex afterwards. To restart
 an auto session in the same conversation, run `pair stop`, then `pair start --resume`
 ([Author conversations](#33-author-conversations)).
 
-`pair start` helps with both:
+`pair start`, `pair status` (text) and `pair init` check public npm for updates. If the CLI
+is current, pair reuses that result for up to 24 hours. If the cache suggests an update,
+pair checks again before showing a notice or attempting an automatic upgrade. If the check
+fails, it skips both. Set `PAIR_NO_UPDATE_CHECK=1` to disable these checks.
 
-- It shows the update notice when a newer release is out. With `PAIR_AUTO_UPGRADE=1`, it installs
-  that release with npm first and runs the same command with it; if the install fails, or npm
-  installs it where this pair can't find it, it starts with the pair you have. The npm check runs
-  at most once a day, and not at all with `PAIR_NO_UPDATE_CHECK`.
+`pair start` also helps load the new version.
+
+- With `PAIR_AUTO_UPGRADE=1`, when a newer release is available, pair asks npm to install
+  `@latest` from your configured registry and runs the same command with the verified install.
+  If installation or verification fails, it starts with the pair you have.
 - It refreshes this worktree's instruction files that an older pair wrote before the agents start,
   so they load the instructions of the pair that starts them.
 - Where auto mode already runs on other pair code (an older version, or another build of this
@@ -945,7 +960,7 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
 | `PAIR_PARTNER` | the default partner | Whom a new request goes to without `--to` ([Participants](#4-participants)) |
 | `PAIR_MAX_ROUNDS` | `3` | Review rounds before escalation; a brainstorm's turns, fixed when it opens |
 | `PAIR_KEEP` | `100` | Finished threads kept; `all` keeps every thread, `0` none |
-| `PAIR_NO_UPDATE_CHECK` | unset | Any value disables the npm release check |
+| `PAIR_NO_UPDATE_CHECK` | unset | Any value disables automatic npm release checks |
 | `PAIR_AUTO_UPGRADE` | unset | Any value: `pair start` installs a newer release first ([Upgrade](#92-upgrade)); needs the npm release check |
 | `PAIR_BELL` | unset | Any value: `pair start` rings the terminal bell when a review round finishes |
 | `PAIR_AUTO_SOCKET_DIR` | `/tmp/pair-auto-<uid>` | Private absolute directory for auto-mode sockets; keep it short |

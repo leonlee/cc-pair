@@ -209,6 +209,7 @@ if (reviewer) {
     appendFileSync(join(dir, cli === 'codex' ? 'rollout-2026-12-17T00-00-00-' + conversation + '.jsonl' : conversation + '.jsonl'), JSON.stringify(cli === 'codex' ? total : {type:'fixture'}) + '\\n');
   }
   if (process.env.TEST_SCENARIO === 'hold') setInterval(()=>{},1000);
+  else if (process.env.TEST_SCENARIO === 'switch') await gate('exit');
   else if (process.env.TEST_SCENARIO === 'brief') {
     // The launch's first command, then optionally an edit to the checkout, then exit.
     try { write('brief.out', await call(['brief'])); } catch (error) { write('brief.out', 'FAILED: ' + (error.output || error.message)); }
@@ -1322,6 +1323,50 @@ test("a resumed Claude author keeps the ID it was given, and its prompts never n
   assert.match((await f.command(["stop"])).stdout, new RegExp(` -- -n fix --resume ${id}$`, "m"));
 });
 
+test("Claude SessionStart follows /clear and /resume without a send, even across a reviewer change", { timeout: 20_000 }, async (t) => {
+  const old = "10f93495-0000-4000-8000-000000000001";
+  const cleared = "0675fb4e-0000-4000-8000-000000000002";
+  const f = fixture(t, { scenario: "switch", reviewerModel: "first", authorArgs: ["--resume", old] });
+  await until(() => existsSync(f.file("author.args.json")), "author started");
+  const args = JSON.parse(f.read("author.args.json"));
+  const [hook] = JSON.parse(args[args.indexOf("--settings") + 1]).hooks.SessionStart;
+  const [handler] = hook.hooks;
+  assert.equal(handler.type, "command");
+  assert.match("clear", new RegExp(hook.matcher));
+  assert.match("resume", new RegExp(hook.matcher));
+  assert.doesNotMatch("fork", new RegExp(hook.matcher));
+  const env = { ...f.env, ...JSON.parse(f.read("author.env.json")), CLAUDE_CODE_SESSION_ID: old };
+  const report = (fields, extra = {}, cwd = f.root) => {
+    const input = JSON.stringify({ hook_event_name: "SessionStart", source: "clear", session_id: cleared, ...fields });
+    const result = spawnSync("/bin/sh", ["-c", handler.command], { input, cwd, env: { ...env, ...extra }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "", "no hook context or handoff text");
+  };
+  report({}, { PAIR_AUTO_RUN: "stale" });
+  report({}, {}, f.socketDir);
+  report({ agent_id: "child" });
+  report({ hook_event_name: "SessionEnd" });
+  report({ source: "fork" });
+  report({ session_id: "invalid" });
+  assert.equal(authorRecord(f).session, old);
+  report({ source: "resume", session_id: "12222222-0000-4000-8000-000000000003" });
+  assert.equal(authorRecord(f).session, "12222222-0000-4000-8000-000000000003");
+  report({});
+  assert.match((await f.command(["status"])).stdout, new RegExp("author session: " + cleared));
+  assert.equal(authorRecord(f).worked, undefined);
+  assert.equal(authorRecord(f).delivered, undefined);
+  writeFileSync(f.file("exit"), "");
+  assert.equal((await f.completed).code, 0, f.output());
+  assert.ok(f.output().includes("last author session: " + cleared));
+  assert.ok(authorRecord(f).restart.endsWith("--reviewer-model first -- --resume " + cleared));
+  for (const model of ["first", "second"]) {
+    const next = startAgain(f, ["claude", "--resume", "--reviewer-model", model]);
+    assert.equal(next.status, 0, next.stderr);
+    assert.deepEqual(JSON.parse(f.read("author.args.json")).slice(0, 2), ["--resume", cleared]);
+    assert.ok(authorRecord(f).start.includes(model));
+  }
+});
+
 test("pair doesn't name a --continue author's conversation", { timeout: 15_000 }, async (t) => {
   const f = fixture(t, { scenario: "hold", authorArgs: ["-c"] });
   await until(() => existsSync(f.file("author.args.json")), "author started");
@@ -2404,6 +2449,31 @@ test("pair start refreshes instruction files an older pair wrote before the agen
   await f.command(["stop"]);
 });
 
+test("pair start rechecks the cached notice just once even if automatic installation fails", async (t) => {
+  const f = fixture(t, {
+    author: "codex", scenario: "brief",
+    setup({ root, env }) {
+      const cache = join(env.XDG_STATE_HOME, "pair", "latest.json");
+      mkdirSync(dirname(cache), { recursive: true });
+      writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), version: "98.0.0" }));
+      const mock = join(root, "fetch.cjs");
+      writeFileSync(mock, `global.fetch = async () => {
+        require("node:fs").appendFileSync("requests", "x");
+        return { ok: true, json: async () => ({version: "99.0.0"}) };
+      };`);
+      writeFileSync(join(root, "npm"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+      Object.assign(env, {
+        NODE_OPTIONS: `--require="${mock}"`, PATH: `${root}:${env.PATH}`, PAIR_NO_UPDATE_CHECK: "", PAIR_AUTO_UPGRADE: "1",
+      });
+    },
+  });
+  assert.equal((await f.completed).code, 0, f.output());
+  assert.match(f.output(), /couldn't upgrade \(npm install exited 1\)/);
+  assert.match(f.output(), /update available: claude-codex-pair \S+ → 99\.0\.0/);
+  assert.doesNotMatch(f.output(), /98\.0\.0/);
+  assert.equal(f.read("requests"), "x");
+});
+
 test("PAIR_AUTO_UPGRADE: pair start installs a newer pair with npm and hands it the same command", { timeout: 20_000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "pair-upgrade-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -2423,9 +2493,21 @@ test("PAIR_AUTO_UPGRADE: pair start installs a newer pair with npm and hands it 
   ].join("\n"));
   const state = join(dir, "state");
   mkdirSync(join(state, "pair"), { recursive: true });
-  writeFileSync(join(state, "pair", "latest.json"), JSON.stringify({ checkedAt: Date.now(), version: "999.0.0" })); // today's npm check
-  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, XDG_STATE_HOME: state, PAIR_HOME: join(dir, "home"), PAIR_NO_UPDATE_CHECK: "", PAIR_AUTO_UPGRADE: "1", CODEX_THREAD_ID: "", CLAUDECODE: "" };
+  const cache = join(state, "pair", "latest.json");
+  const oldNotice = () => writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), version: "998.0.0" }));
+  const mock = join(dir, "fetch.cjs");
+  writeFileSync(mock, `global.fetch = async () => ({ ok: true, json: async () => ({version: process.env.LATEST}) });`);
+  const env = {
+    ...process.env, NODE_OPTIONS: `--require="${mock}"`, LATEST: "998.1.0", PATH: `${bin}:${process.env.PATH}`,
+    XDG_STATE_HOME: state, PAIR_HOME: join(dir, "home"), PAIR_NO_UPDATE_CHECK: "", PAIR_AUTO_UPGRADE: "1",
+    CODEX_THREAD_ID: "", CLAUDECODE: "",
+  };
   const start = (extra = {}) => spawnSync(process.execPath, [CLI, "start", "claude", "--timeout", "0"], { cwd: dir, env: { ...env, ...extra }, encoding: "utf8" });
+  oldNotice();
+  const withdrawn = start({ LATEST: "0.0.1", NPM_INSTALL_STATUS: "1" });
+  assert.match(withdrawn.stderr, /--timeout must be a positive number/);
+  assert.ok(!existsSync(join(dir, "npm.calls")), "a withdrawn release never triggers installation");
+  oldNotice();
   // Each signal sent to this pair alone reaches the new one, as it would have reached the launcher.
   for (const name of ["SIGINT", "SIGHUP", "SIGTERM"]) {
     rmSync(join(dir, "new.json"), { force: true });
@@ -2438,10 +2520,11 @@ test("PAIR_AUTO_UPGRADE: pair start installs a newer pair with npm and hands it 
     wrapper.kill(name);
     assert.equal(await exited, 7, stderr);
     assert.equal(readFileSync(join(dir, "signal"), "utf8"), name);
-    assert.match(stderr, /PAIR_AUTO_UPGRADE: installing claude-codex-pair 999\.0\.0 \(this is [\d.]+\)/);
+    assert.match(stderr, /PAIR_AUTO_UPGRADE: installing claude-codex-pair@latest \(public npm: 998\.1\.0, running: [\d.]+\)/);
     assert.deepEqual(JSON.parse(readFileSync(join(dir, "new.json"), "utf8")), { argv: ["start", "claude", "--timeout", "0"], upgrade: null }, "the same command, and the new pair doesn't upgrade again");
     assert.equal(readFileSync(join(dir, "npm.calls"), "utf8"), "install --global --prefer-online claude-codex-pair@latest\nroot --global\n");
   }
+  assert.equal(JSON.parse(readFileSync(cache)).version, "999.0.0", "record the verified installation");
   const failed = start({ NPM_INSTALL_STATUS: "1" });
   assert.match(failed.stderr, /couldn't upgrade \(npm install exited 1\); starting with [\d.]+[^]*--timeout must be a positive number/, "a failed install starts this pair");
   const elsewhere = start({ NPM_ROOT: join(dir, "elsewhere") });

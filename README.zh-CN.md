@@ -153,6 +153,8 @@ pair start claude --worktree feature/login --resume
 
 pair 为每个 worktree 记录作者对话 ID。启动时还不知道 ID 的话，作者的第一条命令 `pair brief` 或首次审查请求会报告它。作者退出时，pair 会显示已知的 ID 和重启命令。运行 `pair stop` 或在停止后运行 `pair status` 也能看到这些信息。
 
+Claude 担任作者时，pair 会为本次启动添加 [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)。执行 `/clear` 或 `/resume` 后，即使没有再请求审查就退出，pair 也能记录新的对话 ID。更换审查者设置会保留这个 ID。如果 hook 被禁用或记录已经过时，可以用 Claude 退出时显示的 ID 运行 `pair start claude -- --resume <id>`。
+
 带 CLI 的 `pair start claude --resume` 只续接对话，审查者等设置取自这次的命令行，没写的用默认值。引导式启动和上面提到的重启命令会沿用保存的设置，包括通过 `pair reviewer` 做的调整。
 
 如果另一个应用或终端还开着同一条 Codex 对话，先在那里关闭它。`pair stop` 只停止自己管理的进程，检测到对话仍被占用时会提醒你。续接时 pair 会短暂等待，若对话仍被占用，就在启动作者前退出，保留上次的重启命令。关闭对话后重试原命令即可。如果 Codex 已显示 “This conversation is open in another app”，在另一端关闭对话后，回到 Codex 按 `R`。不要删除锁文件。
@@ -395,6 +397,8 @@ pair help [command]
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
 version: claude-codex-pair 0.13.2
+cli: /Users/you/.nvm/versions/node/v22.17.0/lib/node_modules/claude-codex-pair/dist/pair.js
+node: v22.17.0 (/Users/you/.nvm/versions/node/v22.17.0/bin/node)
 claude-to-codex: idle
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -410,6 +414,8 @@ auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.13.2
   last round: thread 2026-11-06T05-19-31-945Z-da0bac · verdict approve · finished 14:57:39, took 2m7s · tokens 545.1K in (85% cached), 3.8K out
   log: /Users/you/.local/state/pair/your-repo-12345678/auto.log
 ```
+
+开头几行显示执行 `status` 的 CLI 和 Node 版本及路径。使用 `--json` 时，查看 `version`、`cliPath`、`nodeVersion` 和 `nodePath`。`auto mode` 一行显示启动当前会话时使用的 pair 版本，升级后仍可能是旧版。
 
 说明文件的状态有 `current`、`stale`、`missing`、`unreadable`、`newer`（由更新的 pair 写入）。`missing` 或 `stale` 时运行 `pair init`，然后重新加载 agent。
 
@@ -431,11 +437,13 @@ pair reset --as claude    # 只重置 claude 发起的方向
 
 在你自己的终端里运行 `pair upgrade`，因为 agent 的沙箱可能会限制联网或全局安装。pair 会查询 npm 上的最新版本，按版本号安装，在 `npm root --global` 下核对安装结果后再刷新当前 worktree 的说明文件。查询失败时，pair 会尝试安装 `@latest` 并确认安装的版本比当前版本新。之后重启 Claude Code 和 Codex。
 
-如果 `pair status` 仍显示旧版 CLI，在同一个终端里检查 `which pair` 和 `npm root --global`。用 nvm 管理的不同 Node 版本可以各有一份全局安装。
+安装验证通过或确认已是最新版后，pair 会刷新更新缓存。如果 `pair status` 仍显示旧版 CLI，在同一终端里对照 `cli`、`node` 的路径和 `which pair`、`npm root --global` 的输出。用 nvm 管理的不同 Node 版本可以各有一份全局安装。要让已有自动会话加载新版并续接原对话，先运行 `pair stop`，再运行 `pair start --resume`。
+
+`pair start`、`pair status`（文本模式）和 `pair init` 会向 npm 公共仓库检查更新。没有新版本时，检查结果最多复用 24 小时。如果缓存显示有新版本，pair 会在提示或自动升级前重新查询。查询失败时跳过提示和自动升级。设置 `PAIR_NO_UPDATE_CHECK=1` 可关闭这些检查。
 
 `pair start` 也会帮你升级：
 
-- 有新版本时显示提示。设置 `PAIR_AUTO_UPGRADE=1` 后，会先用 npm 安装新版本，再用新版本执行同一条命令；安装失败就用当前版本照常启动。npm 检查每天最多一次，设置 `PAIR_NO_UPDATE_CHECK` 时不检查。
+- 设置 `PAIR_AUTO_UPGRADE=1` 后，发现有新版本时，pair 会从你配置的 npm 仓库安装 `@latest`，验证通过后用新版执行同一条命令。安装或验证失败时，仍用当前版本启动。
 - 启动 agent 之前，刷新由旧版本 pair 写的说明文件。
 - 如果这个 worktree 里正在运行的会话用的是旧代码（更旧的版本，或同一版本的另一个构建），`pair start` 会问是否停掉它，再用当前版本启动，必须输入 `y` 才会停。直接运行 `pair start` 还会提议续接那个对话。`pair status` 和 `pair ps` 会显示每个会话的 pair 版本。
 
@@ -461,7 +469,7 @@ npm uninstall -g claude-codex-pair
 | `PAIR_PARTNER` | 默认搭档 | 不带 `--to` 时新请求发给谁 |
 | `PAIR_MAX_ROUNDS` | `3` | 升级前的审查轮数；头脑风暴的轮数 |
 | `PAIR_KEEP` | `100` | 保留多少个已结束的线程；`all` 全部保留 |
-| `PAIR_NO_UPDATE_CHECK` | 未设置 | 任意值：关闭 npm 版本检查 |
+| `PAIR_NO_UPDATE_CHECK` | 未设置 | 任意值关闭 npm 自动更新检查 |
 | `PAIR_AUTO_UPGRADE` | 未设置 | 任意值：`pair start` 先安装新版本（需要 npm 版本检查） |
 | `PAIR_BELL` | 未设置 | 任意值：每轮审查结束时终端响铃 |
 | `PAIR_AUTO_SOCKET_DIR` | `/tmp/pair-auto-<uid>` | 自动模式 socket 所在的私有目录，路径要短 |

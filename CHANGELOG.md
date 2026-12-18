@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- `pair start --resume` now follows Claude's `/clear` and `/resume` through a launch-only
+  hook, even when the author exits without sending another review request.
+- Pair rechecks cached updates before displaying a notice or starting an automatic upgrade.
+  A verified upgrade or confirmation that the CLI is current refreshes the cache.
+- `pair status` shows the CLI and Node paths and versions to help diagnose different
+  global installations and sessions still running an older version.
+
 ## 0.13.2 (2026-12-18)
 
 - `pair stop` now warns if it cannot confirm that all managed process groups exited or

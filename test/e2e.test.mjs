@@ -307,6 +307,11 @@ test("status diagnoses instructions without writing, and ignores user content ou
   assert.match(before, /^channel: /, "keep the channel on the first line");
   assert.ok(before.includes(`worktree: ${realpathSync(root)}\n`));
   assert.ok(before.includes(`version: claude-codex-pair ${version}\n`));
+  const runtime = JSON.parse(ok(["status", "--json"]));
+  assert.equal(runtime.cliPath, realpathSync(CLI));
+  assert.equal(runtime.nodeVersion, process.version);
+  assert.equal(runtime.nodePath, process.execPath);
+  assert.ok(before.includes(`cli: ${runtime.cliPath}\nnode: ${runtime.nodeVersion} (${runtime.nodePath})\n`));
   assert.match(before, /AGENTS\.md \(pair section\): missing/);
   assert.match(before, /\.claude\/skills\/pair\/SKILL\.md: missing/);
   assert.match(before, /Run `pair init`/);
@@ -1545,16 +1550,40 @@ test("send and wait refresh instructions an older pair wrote, never ones a newer
   assert.doesNotMatch(status, /Run `pair init`/);
 });
 
-test("status shows the cached npm version when it is newer, and never checks when opted out", () => {
+test("status rechecks cached updates, stays quiet offline, and caches a current result for a day", () => {
   const { root, env } = sandbox();
-  const status = (extra) => spawnSync("node", [CLI, "status"], { cwd: root, env: { ...env, ...extra }, encoding: "utf8" }).stdout;
+  const version = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")).version;
+  const mock = join(root, "fetch.cjs");
+  writeFileSync(mock, `global.fetch = async (url) => {
+    require("node:fs").appendFileSync("requests", url + "\\n");
+    if (!process.env.LATEST) throw new Error("offline");
+    return { ok: !process.env.HTTP_ERROR, json: async () => ({version: process.env.LATEST}) };
+  };`);
+  const status = (latest, extra = {}, args = []) => {
+    const result = spawnSync(process.execPath, ["--require", mock, CLI, "status", ...args], {
+      cwd: root, env: { ...env, PAIR_NO_UPDATE_CHECK: "", LATEST: latest, ...extra }, encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
   const cache = join(root, "state", "pair", "latest.json");
   mkdirSync(dirname(cache), { recursive: true });
   writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), version: "99.0.0" }));
-  assert.match(status({ PAIR_NO_UPDATE_CHECK: "" }), /update available: claude-codex-pair \S+ → 99\.0\.0\. Run `pair upgrade`/);
-  assert.doesNotMatch(status({}), /update available/);
-  writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), version: "0.0.1" }));
-  assert.doesNotMatch(status({ PAIR_NO_UPDATE_CHECK: "" }), /update available/);
+  assert.doesNotMatch(status("100.0.0", { PAIR_NO_UPDATE_CHECK: "1" }), /update available/);
+  assert.equal(JSON.parse(status("100.0.0", {}, ["--json"])).version, version);
+  assert.ok(!existsSync(join(root, "requests")), "opt-out and JSON status never fetch");
+  assert.match(status("100.0.0"), /update available: claude-codex-pair \S+ → 100\.0\.0\. Run `pair upgrade`/);
+  assert.equal(JSON.parse(readFileSync(cache)).version, "100.0.0");
+  assert.doesNotMatch(status(""), /update available/);
+  assert.doesNotMatch(status("101.0.0", { HTTP_ERROR: "1" }), /update available/);
+  assert.doesNotMatch(status("invalid"), /update available/);
+  assert.equal(JSON.parse(readFileSync(cache)).version, "100.0.0", "lookup failures leave the cache intact");
+  assert.doesNotMatch(status(version), /update available/, "the advertised update was withdrawn");
+  const calls = readFileSync(join(root, "requests"), "utf8");
+  assert.doesNotMatch(status("101.0.0"), /update available/);
+  assert.equal(readFileSync(join(root, "requests"), "utf8"), calls, "current result avoids another request");
+  writeFileSync(cache, JSON.stringify({ checkedAt: Date.now() - 86400001, version }));
+  assert.match(status("101.0.0"), /→ 101\.0\.0/);
 });
 
 test("upgrade installs only a newer version, then reports just the new init's file changes where pair is set up", () => {
@@ -1587,6 +1616,10 @@ test("upgrade installs only a newer version, then reports just the new init's fi
   const install = "npm install --global --prefer-online claude-codex-pair@99.0.0";
   const check = "npm root --global";
   const version = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")).version;
+  const cache = join(env.XDG_STATE_HOME, "pair", "latest.json");
+  mkdirSync(dirname(cache), { recursive: true });
+  writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), version: "97.0.0" }));
+  const cachedVersion = () => JSON.parse(readFileSync(cache)).version;
   // npm can reinstall a cached version and still exit 0, even before this worktree has instructions.
   setInstalled(version);
   const stale = upgrade();
@@ -1595,9 +1628,11 @@ test("upgrade installs only a newer version, then reports just the new init's fi
   assert.match(stale.out, /expected claude-codex-pair@99\.0\.0/);
   assert.ok(stale.out.includes(version));
   assert.doesNotMatch(stale.out, /upgraded:/);
+  assert.equal(cachedVersion(), "97.0.0", "never record an unverified install");
   setInstalled("99.0.0");
   const fresh = upgrade();
   assert.equal(fresh.code, 0, fresh.out);
+  assert.equal(cachedVersion(), "99.0.0");
   assert.deepEqual(fresh.calls, [view, install, check], "no init where pair isn't set up");
   assert.match(fresh.out, /upgraded: claude-codex-pair \S+ → 99\.0\.0\. Restart Claude Code and Codex sessions/);
 
@@ -1609,6 +1644,7 @@ test("upgrade installs only a newer version, then reports just the new init's fi
 
   const current = upgrade({ NPM_LATEST: version });
   assert.equal(current.code, 0, current.out);
+  assert.equal(cachedVersion(), version, "already current clears an obsolete update");
   assert.deepEqual(current.calls, [view], "nothing to install");
   assert.equal(current.out, `already up to date: claude-codex-pair ${version}\n`);
   const skillPath = join(root, ".claude", "skills", "pair", "SKILL.md");
@@ -1630,6 +1666,7 @@ test("upgrade installs only a newer version, then reports just the new init's fi
   const fallback = "npm install --global --prefer-online claude-codex-pair@latest";
   const offline = upgrade({ NPM_VIEW_EXIT: "1" });
   assert.equal(offline.code, 0, offline.out);
+  assert.equal(cachedVersion(), "98.0.0", "fallback caches what npm installed");
   assert.deepEqual(offline.calls, [view, fallback, check, "new pair init"]);
   assert.match(offline.out, /→ 98\.0\.0\./, "report what npm actually installed");
   const badView = upgrade({ NPM_LATEST: "file:unexpected" });

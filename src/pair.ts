@@ -51,7 +51,8 @@ const PAIR_SECTION = /<!-- pair:start -->[\s\S]*?<!-- pair:end -->\n?/;
 const PAIR_SECTIONS = /<!-- pair:start -->[\s\S]*?<!-- pair:end -->(?:\r?\n)?/g; // for removal, CRLF too
 // SKILL.md as released versions wrote it (0.1.0 and 0.1.1), so `uninit` can tell it from an edited one.
 const RELEASED_SKILL_SHA256 = ["e9afb64c53d5e90f935bcb66406601a31a91b37758467cf867713e245f8af288"];
-const PACKAGE_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const CLI_PATH = fileURLToPath(import.meta.url);
+const PACKAGE_ROOT = join(dirname(CLI_PATH), "..");
 const PACKAGE: { name: string; version: string } = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8"));
 // Which pair wrote an instruction file, so an older pair never rolls back what a newer one wrote.
 const STAMP = /<!-- pair (\S+) -->\n/;
@@ -2114,7 +2115,7 @@ async function statusJson(channel: string, root: string): Promise<string> {
     return Object.fromEntries([...defaults, ...others].map((thread) => [basename(thread.lane), openState(thread, listMessages(thread))]));
   });
   return JSON.stringify({
-    channel, worktree: root, version: PACKAGE.version, lanes,
+    channel, worktree: root, version: PACKAGE.version, cliPath: CLI_PATH, nodeVersion: process.version, nodePath: process.execPath, lanes,
     instructions: {
       agents: instructionState(root, join(root, "AGENTS.md"), codexSection(), true),
       skill: instructionState(root, join(root, ".claude", "skills", "pair", "SKILL.md"), claudeSkill()),
@@ -2137,6 +2138,8 @@ function status(channel: string, root: string, served = false): string {
     `channel: ${channel}`,
     `worktree: ${root}`,
     `version: ${PACKAGE.name} ${PACKAGE.version}`,
+    `cli: ${CLI_PATH}`,
+    `node: ${process.version} (${process.execPath})`,
     ...lanes,
     "instructions on disk (does not verify what running agents loaded):",
     `  AGENTS.md (pair section): ${agents}`,
@@ -2214,15 +2217,36 @@ function isNewer(version: string, than: string): boolean {
   return version.localeCompare(than, "en", { numeric: true }) > 0;
 }
 
-/** The latest version on npm, checked at most once a day; undefined when opted out or the check fails. */
-async function latestVersion(): Promise<string | undefined> {
+/** Shared across Node installations. Never leave a partial answer for another CLI. */
+function cacheLatest(version: string): void {
+  const cache = join(stateHome(), "latest.json");
+  const tmp = `${cache}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    mkdirSync(dirname(cache), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ checkedAt: Date.now(), version }), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, cache);
+  } catch {
+    // Cache failures must not turn a verified installation into a failed upgrade.
+    try { rmSync(tmp, { force: true }); } catch { /* read-only state directory */ }
+  }
+}
+
+// A guided start and a failed automatic upgrade can reach the notice in the same process.
+let updateCheck: Promise<string | undefined> | undefined;
+function latestVersion(): Promise<string | undefined> {
+  return updateCheck ??= checkLatestVersion();
+}
+
+async function checkLatestVersion(): Promise<string | undefined> {
   if (process.env.PAIR_NO_UPDATE_CHECK) {
     return undefined;
   }
   const cache = join(stateHome(), "latest.json");
   try {
     const cached = JSON.parse(readFileSync(cache, "utf8"));
-    if (Date.now() - cached.checkedAt < UPDATE_CHECK_MS && typeof cached.version === "string") {
+    // A cached update may have been withdrawn or superseded. Only reuse a quiet result.
+    const age = typeof cached.checkedAt === "number" ? Date.now() - cached.checkedAt : NaN;
+    if (age >= 0 && age < UPDATE_CHECK_MS && isPackageVersion(cached.version) && !isNewer(cached.version, PACKAGE.version)) {
       return cached.version;
     }
   } catch {
@@ -2231,20 +2255,20 @@ async function latestVersion(): Promise<string | undefined> {
   let version: unknown;
   try {
     // ponytail: the public registry, not npm's configured one; read `npm config get registry` if mirrors matter
-    const response = await fetch(`https://registry.npmjs.org/${PACKAGE.name}/latest`, { signal: AbortSignal.timeout(2000) });
+    const response = await fetch(`https://registry.npmjs.org/${PACKAGE.name}/latest`, {
+      headers: { "Cache-Control": "no-cache" }, signal: AbortSignal.timeout(2000),
+    });
+    if (!response.ok) {
+      return undefined;
+    }
     version = ((await response.json()) as { version?: unknown }).version;
   } catch {
     return undefined; // offline or sandboxed: the notice is best-effort
   }
-  if (typeof version !== "string") {
+  if (!isPackageVersion(version)) {
     return undefined;
   }
-  try {
-    mkdirSync(dirname(cache), { recursive: true });
-    writeFileSync(cache, JSON.stringify({ checkedAt: Date.now(), version }));
-  } catch {
-    // a read-only state dir only means checking again next time
-  }
+  cacheLatest(version);
   return version;
 }
 
@@ -2288,6 +2312,7 @@ function verifiedInstall(expected?: string): { entry: string; version: string } 
     const actual = typeof found === "string" ? found : "no version";
     throw new PairError(`expected ${wanted}, found ${actual} in ${manifest}. Check \`npm root --global\` and your Node version`);
   }
+  cacheLatest(found);
   return { entry: join(root, "dist", "pair.js"), version: found };
 }
 
@@ -2300,10 +2325,10 @@ async function upgradeFirst(argv: string[]): Promise<number | undefined> {
   if (!latest || !isNewer(latest, PACKAGE.version)) {
     return undefined;
   }
-  console.error(`pair: PAIR_AUTO_UPGRADE: installing ${PACKAGE.name} ${latest} (this is ${PACKAGE.version})`);
+  console.error(`pair: PAIR_AUTO_UPGRADE: installing ${PACKAGE.name}@latest (public npm: ${latest}, running: ${PACKAGE.version})`);
   let installed: string;
   try {
-    // The daily notice can be older than the registry's current release.
+    // npm's configured registry may differ from the public registry used for notices.
     const status = installPair();
     if (status !== 0) {
       throw new PairError(`npm install exited ${status}`);
@@ -2393,6 +2418,7 @@ function upgrade(root: string): number {
   const answer = view.status === 0 ? view.stdout.trim() : "";
   const latest = isPackageVersion(answer) ? answer : undefined;
   if (latest && !isNewer(latest, PACKAGE.version)) {
+    cacheLatest(latest);
     let note: string | undefined;
     try {
       const { refreshed, failed } = refreshStale(root); // refreshing is all that is left to do, so a failure fails upgrade
@@ -3256,7 +3282,7 @@ environment:
   PAIR_PARTNER           whom a new request goes to without --to (default: claude's or codex's partner)
   PAIR_MAX_ROUNDS        review rounds before a thread is escalated, or a new brainstorm's turns (default 3)
   PAIR_KEEP              finished threads to keep: a number, or all (default 100)
-  PAIR_NO_UPDATE_CHECK   any value turns off the daily npm version check
+  PAIR_NO_UPDATE_CHECK   any value turns off automatic npm version checks
   PAIR_AUTO_UPGRADE      any value: pair start installs a newer pair from npm first, then runs with it (not with PAIR_NO_UPDATE_CHECK)
   PAIR_BELL              any value: pair start rings the terminal bell when a review round finishes
   PAIR_AUTO_SOCKET_DIR   private absolute directory for auto-mode sockets (default /tmp/pair-auto-<uid>)`;
@@ -3421,7 +3447,7 @@ ${AS_OPTION}
   --timeout SECONDS            give up after this long (default ${DEFAULT_WAIT_SECONDS})`,
   status: `usage: pair status [--json]
 
-Show this worktree's channel, the installed version, each lane's state, whether the instruction
+Show this worktree's channel, the CLI and Node versions and paths, each lane's state, whether the instruction
 files on disk are current, the Codex notification registration, and auto mode, including the
 running round and the last finished one. It doesn't modify the worktree or the channel. --json
 prints the lanes, instruction states and the auto session's own state as JSON, for scripts.`,
@@ -3617,6 +3643,22 @@ async function main(argv: string[]): Promise<number> {
       case "_auto-guardian":
         await runGuardian();
         return 0;
+      case "_claude-session": {
+        // SessionStart supplies the new ID on stdin. Never send the hook payload or print
+        // a brief into Claude's context. A disabled hook or a stopped owner is harmless.
+        const { PAIR_AUTO_ROLE, PAIR_AUTO_CLI, PAIR_AUTO_RUN } = process.env;
+        if (PAIR_AUTO_ROLE !== "author" || PAIR_AUTO_CLI !== "claude" || !PAIR_AUTO_RUN || servedChild) {
+          return 0;
+        }
+        try {
+          const event = JSON.parse(readFileSync(0, "utf8"));
+          if (event.hook_event_name === "SessionStart" && (event.source === "clear" || event.source === "resume")
+              && !event.agent_id && typeof event.session_id === "string") {
+            await autoCall(owner, { action: "claude-session", run: PAIR_AUTO_RUN, root, author: event.session_id });
+          }
+        } catch { /* best effort, like the ID reported by a later brief or review */ }
+        return 0;
+      }
       case "start": {
         if (process.env.PAIR_AUTO_UPGRADE) {
           try { checkOwnTerminal(); } catch (error) { throw new PairError(errorMessage(error)); } // never npm install from inside an agent
@@ -3810,7 +3852,7 @@ async function main(argv: string[]): Promise<number> {
             throw new PairError(`${refusal} before starting auto mode`);
           }
           return await startAuto({
-            ...choices, authorName, reviewerName, authorArgs, root: startRoot, channel: startChannel, stateDir: stateDir(startChannel), entry: fileURLToPath(import.meta.url), session,
+            ...choices, authorName, reviewerName, authorArgs, root: startRoot, channel: startChannel, stateDir: stateDir(startChannel), entry: CLI_PATH, session,
             restartOptions: pairing.concat([
               ["--claude", values.claude], ["--codex", values.codex], ["--timeout", values.timeout], ["--grace", values.grace], ["--max-reviews", values["max-reviews"]],
             ].flatMap(([name, value]) => value === undefined ? [] : [name!, value])).concat(values["reviewer-args"] === undefined ? [] : [`--reviewer-args=${values["reviewer-args"]}`])
