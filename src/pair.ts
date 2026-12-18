@@ -2255,22 +2255,40 @@ async function updateNotice(): Promise<string[]> {
     : [];
 }
 
-/** Runs npm install for the latest pair, its output on this terminal; npm's exit status. */
-function installLatest(): number {
-  const install = spawnSync("npm", ["install", "--global", `${PACKAGE.name}@latest`], { stdio: "inherit" });
+/** Only use a single version as an install target, never an arbitrary npm specifier. */
+function isPackageVersion(value: unknown): value is string {
+  return typeof value === "string" && /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/.test(value);
+}
+
+/** npm view and install can resolve @latest from different cached registry responses. */
+function installPair(target: string = "latest"): number {
+  const install = spawnSync("npm", ["install", "--global", "--prefer-online", `${PACKAGE.name}@${target}`], { stdio: "inherit" });
   if (install.error) {
     throw new PairError(`couldn't run npm: ${install.error.message}`);
   }
   return install.status ?? 1;
 }
 
-/** The pair npm just installed, not whatever `pair` comes first on PATH, which may be an older copy. */
-function installedEntry(otherwise: string): string {
+/** Verify npm's copy before refreshing instructions, handing off a start or reporting success. */
+function verifiedInstall(expected?: string): { entry: string; version: string } {
   const globalRoot = spawnSync("npm", ["root", "--global"], { encoding: "utf8" });
-  if (globalRoot.error || globalRoot.status !== 0) {
-    throw new PairError(`installed, but \`npm root --global\` failed; ${otherwise}`);
+  if (globalRoot.status !== 0 || !isAbsolute(globalRoot.stdout.trim())) {
+    throw new PairError("couldn't verify the install: `npm root --global` failed");
   }
-  return join(globalRoot.stdout.trim(), PACKAGE.name, "dist", "pair.js");
+  const root = join(globalRoot.stdout.trim(), PACKAGE.name);
+  const manifest = join(root, "package.json");
+  let found: unknown;
+  try {
+    found = (JSON.parse(readFileSync(manifest, "utf8")) as { version?: unknown }).version;
+  } catch (error) {
+    throw new PairError(`couldn't verify ${manifest}: ${errorMessage(error)}`);
+  }
+  if (!isPackageVersion(found) || !isNewer(found, PACKAGE.version) || (expected && found !== expected)) {
+    const wanted = expected ? `${PACKAGE.name}@${expected}` : `${PACKAGE.name} newer than ${PACKAGE.version}`;
+    const actual = typeof found === "string" ? found : "no version";
+    throw new PairError(`expected ${wanted}, found ${actual} in ${manifest}. Check \`npm root --global\` and your Node version`);
+  }
+  return { entry: join(root, "dist", "pair.js"), version: found };
 }
 
 /**
@@ -2285,21 +2303,12 @@ async function upgradeFirst(argv: string[]): Promise<number | undefined> {
   console.error(`pair: PAIR_AUTO_UPGRADE: installing ${PACKAGE.name} ${latest} (this is ${PACKAGE.version})`);
   let installed: string;
   try {
-    const status = installLatest();
+    // The daily notice can be older than the registry's current release.
+    const status = installPair();
     if (status !== 0) {
       throw new PairError(`npm install exited ${status}`);
     }
-    installed = installedEntry("start the new pair yourself");
-    // npm may install for another Node (Volta, a second npm on PATH): hand over only to what it put there.
-    let found: unknown;
-    try {
-      found = (JSON.parse(readFileSync(join(dirname(installed), "..", "package.json"), "utf8")) as { version?: unknown }).version;
-    } catch {
-      found = undefined;
-    }
-    if (typeof found !== "string" || !isNewer(found, PACKAGE.version)) {
-      throw new PairError(`npm reports its global packages in ${dirname(dirname(dirname(installed)))}, which has no newer ${PACKAGE.name}`);
-    }
+    installed = verifiedInstall().entry;
   } catch (error) {
     console.error(`pair: couldn't upgrade (${errorMessage(error)}); starting with ${PACKAGE.version}`);
     return undefined;
@@ -2380,8 +2389,9 @@ async function replaceOtherBuild(target: string, yes: boolean, build: string): P
 /** Installs the latest pair, then lets the new version refresh this worktree's instructions. */
 function upgrade(root: string): number {
   // npm's own answer, from the registry it installs from; if it fails, the install reports why.
-  const view = spawnSync("npm", ["view", PACKAGE.name, "version"], { encoding: "utf8" });
-  const latest = view.status === 0 ? view.stdout.trim() : undefined;
+  const view = spawnSync("npm", ["view", `${PACKAGE.name}@latest`, "version", "--prefer-online"], { encoding: "utf8" });
+  const answer = view.status === 0 ? view.stdout.trim() : "";
+  const latest = isPackageVersion(answer) ? answer : undefined;
   if (latest && !isNewer(latest, PACKAGE.version)) {
     let note: string | undefined;
     try {
@@ -2397,16 +2407,17 @@ function upgrade(root: string): number {
     console.log(`already up to date: ${PACKAGE.name} ${PACKAGE.version}${note ? `\n${note}` : ""}`);
     return 0;
   }
-  const status = installLatest();
+  const status = installPair(latest);
   if (status !== 0) {
     return status;
   }
+  const installed = verifiedInstall(latest);
   const states = [
     instructionState(root, join(root, ".claude", "skills", "pair", "SKILL.md"), claudeSkill()),
     instructionState(root, join(root, "AGENTS.md"), codexSection(), true),
   ];
   if (states.some((state) => state !== "missing")) {
-    const init = spawnSync(process.execPath, [installedEntry("run `pair init` yourself"), "init"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+    const init = spawnSync(process.execPath, [installed.entry, "init"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
     if (init.error || init.status !== 0) {
       throw new PairError(`installed, but the new \`pair init\` failed${init.error ? `: ${init.error.message}` : ""}; run it yourself`);
     }
@@ -2414,7 +2425,7 @@ function upgrade(root: string): number {
     console.log(init.stdout.split("\n").filter((line) => /^(?:wrote|kept|refused): /.test(line)).join("\n"));
   }
   console.log(
-    `upgraded: ${PACKAGE.name} ${PACKAGE.version} → ${latest ?? "latest"}. Restart Claude Code and Codex sessions to load it; other worktrees refresh on their next pair send or wait.`,
+    `upgraded: ${PACKAGE.name} ${PACKAGE.version} → ${installed.version}. Restart Claude Code and Codex sessions to load it; other worktrees refresh on their next pair send or wait.`,
   );
   return 0;
 }

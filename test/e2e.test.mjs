@@ -1535,6 +1535,8 @@ test("upgrade installs only a newer version, then reports just the new init's fi
   }
   const installed = join(globalRoot, "claude-codex-pair", "dist", "pair.js");
   mkdirSync(dirname(installed), { recursive: true });
+  const manifest = join(globalRoot, "claude-codex-pair", "package.json");
+  const setInstalled = (version) => writeFileSync(manifest, JSON.stringify({ name: "claude-codex-pair", version }));
   writeFileSync(
     installed,
     `require("node:fs").appendFileSync(${JSON.stringify(calls)}, "new pair " + process.argv.slice(2).join(" ") + "\\n");\n` +
@@ -1546,11 +1548,22 @@ test("upgrade installs only a newer version, then reports just the new init's fi
     return { code: result.status, out: result.stdout + result.stderr, calls: readFileSync(calls, "utf8").trimEnd().split("\n") };
   };
 
-  const view = "npm view claude-codex-pair version";
-  const install = "npm install --global claude-codex-pair@latest";
+  const view = "npm view claude-codex-pair@latest version --prefer-online";
+  const install = "npm install --global --prefer-online claude-codex-pair@99.0.0";
+  const check = "npm root --global";
+  const version = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")).version;
+  // npm can reinstall a cached version and still exit 0, even before this worktree has instructions.
+  setInstalled(version);
+  const stale = upgrade();
+  assert.equal(stale.code, 1, stale.out);
+  assert.deepEqual(stale.calls, [view, install, check]);
+  assert.match(stale.out, /expected claude-codex-pair@99\.0\.0/);
+  assert.ok(stale.out.includes(version));
+  assert.doesNotMatch(stale.out, /upgraded:/);
+  setInstalled("99.0.0");
   const fresh = upgrade();
   assert.equal(fresh.code, 0, fresh.out);
-  assert.deepEqual(fresh.calls, [view, install], "no init where pair isn't set up");
+  assert.deepEqual(fresh.calls, [view, install, check], "no init where pair isn't set up");
   assert.match(fresh.out, /upgraded: claude-codex-pair \S+ → 99\.0\.0\. Restart Claude Code and Codex sessions/);
 
   ok(["init"]);
@@ -1559,7 +1572,6 @@ test("upgrade installs only a newer version, then reports just the new init's fi
   assert.match(upgraded.out, /^wrote: \/x\/SKILL\.md\nkept: \/x\/AGENTS\.md \(pair section\) \(current\)\nupgraded: /m);
   assert.doesNotMatch(upgraded.out, /channel: c|sandbox setup|codex mcp add/, "only what init did to the files");
 
-  const version = JSON.parse(readFileSync(join(import.meta.dirname, "..", "package.json"), "utf8")).version;
   const current = upgrade({ NPM_LATEST: version });
   assert.equal(current.code, 0, current.out);
   assert.deepEqual(current.calls, [view], "nothing to install");
@@ -1575,9 +1587,31 @@ test("upgrade installs only a newer version, then reports just the new init's fi
   }
   assert.match(upgrade({ NPM_LATEST: version }).out, /^already up to date: .*\npair: refreshed .*SKILL\.md/, "but still refreshes this worktree");
 
+  setInstalled("98.0.0");
+  const mismatch = upgrade();
+  assert.equal(mismatch.code, 1, mismatch.out);
+  assert.deepEqual(mismatch.calls, [view, install, check], "never init with the wrong version");
+  assert.match(mismatch.out, /98\.0\.0/);
+  const fallback = "npm install --global --prefer-online claude-codex-pair@latest";
   const offline = upgrade({ NPM_VIEW_EXIT: "1" });
-  assert.deepEqual(offline.calls.slice(0, 2), [view, install], "a failed version check leaves it to the install");
-  assert.match(offline.out, /→ latest\./);
+  assert.equal(offline.code, 0, offline.out);
+  assert.deepEqual(offline.calls, [view, fallback, check, "new pair init"]);
+  assert.match(offline.out, /→ 98\.0\.0\./, "report what npm actually installed");
+  const badView = upgrade({ NPM_LATEST: "file:unexpected" });
+  assert.deepEqual(badView.calls, [view, fallback, check, "new pair init"]);
+  setInstalled("unknown");
+  const badVersion = upgrade({ NPM_VIEW_EXIT: "1" });
+  assert.equal(badVersion.code, 1, badVersion.out);
+  assert.deepEqual(badVersion.calls, [view, fallback, check]);
+  setInstalled(version);
+  const unchanged = upgrade({ NPM_VIEW_EXIT: "1" });
+  assert.equal(unchanged.code, 1, unchanged.out);
+  assert.doesNotMatch(unchanged.out, /upgraded:/);
+  writeFileSync(manifest, "invalid");
+  const unreadable = upgrade();
+  assert.equal(unreadable.code, 1, unreadable.out);
+  assert.deepEqual(unreadable.calls, [view, install, check]);
+  assert.doesNotMatch(unreadable.out, /upgraded:/);
   const failed = upgrade({ NPM_EXIT: "3" });
   assert.equal(failed.code, 3);
   assert.deepEqual(failed.calls, [view, install], "no init after a failed install");

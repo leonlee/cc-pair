@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Fix `pair upgrade` reporting success when npm reinstalled a cached older release. It requests
+  the version returned by `npm view` and checks the installed version before refreshing the
+  worktree or reporting success. If the lookup fails, it tries `@latest` and verifies that the
+  installed version is newer.
+
 ## 0.13.0 (2026-12-18)
 
 - Continue a task in another author conversation in the same worktree. When a handoff is
