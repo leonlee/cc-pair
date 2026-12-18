@@ -1,13 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.13.3 (2026-12-18)
 
-- `pair start --resume` now follows Claude's `/clear` and `/resume` through a launch-only
-  hook, even when the author exits without sending another review request.
-- Pair rechecks cached updates before displaying a notice or starting an automatic upgrade.
-  A verified upgrade or confirmation that the CLI is current refreshes the cache.
-- `pair status` shows the CLI and Node paths and versions to help diagnose different
-  global installations and sessions still running an older version.
+- Claude authors now keep the right conversation after `/clear` or `/resume`, even if
+  you exit before the next review. Changing reviewer settings preserves that ID.
+  Pair adds a `SessionStart` hook for the current launch only.
+- Pair rechecks cached updates before showing a notice or attempting an automatic
+  upgrade. A failed check skips both. A verified install or confirmation that the
+  CLI is current refreshes the cache.
+- `pair status` shows the CLI and Node versions and paths so you can identify which
+  global installation your shell uses.
+
+If a previous launch saved the wrong conversation or Claude hooks are disabled,
+use `pair start claude -- --resume <id>` with the ID Claude printed on exit.
 
 ## 0.13.2 (2026-12-18)
 

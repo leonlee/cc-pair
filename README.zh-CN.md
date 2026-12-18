@@ -396,7 +396,7 @@ pair help [command]
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.13.2
+version: claude-codex-pair 0.13.3
 cli: /Users/you/.nvm/versions/node/v22.17.0/lib/node_modules/claude-codex-pair/dist/pair.js
 node: v22.17.0 (/Users/you/.nvm/versions/node/v22.17.0/bin/node)
 claude-to-codex: idle
@@ -406,7 +406,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.13.2
+auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.13.3
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   review time limit: 1800s per round, not counting sleep
