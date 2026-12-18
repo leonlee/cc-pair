@@ -25,7 +25,7 @@ pair start codex
 
 **[cc-pair 最佳实践工作流](docs/best-practices.zh-CN.md)** 从需求讲到合并，包含可直接使用的提示词、审查流程图和多 worktree 并行开发示例。
 
-本文跟随主分支更新。任务交接、`pair brief` 等尚未发布到 npm 的变更见[更新日志](CHANGELOG.md#unreleased)。
+任务交接和 `pair brief` 从 0.13.0 开始提供。各版本的变更见[更新日志](CHANGELOG.md)。
 
 ## 特性
 
@@ -392,7 +392,7 @@ pair help [command]
 ```
 channel: /Users/you/.pair/your-repo-12345678
 worktree: /Users/you/your-repo
-version: claude-codex-pair 0.12.0
+version: claude-codex-pair 0.13.0
 claude-to-codex: idle
 codex-to-claude: idle
 instructions on disk (does not verify what running agents loaded):
@@ -400,7 +400,7 @@ instructions on disk (does not verify what running agents loaded):
   .claude/skills/pair/SKILL.md: current
 codex notifications: no session registered
 waiting: nobody
-auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.12.0
+auto mode: claude author, codex reviewer · idle · owner 41820 · pair 0.13.0
   author session: 3f6c2a1e-5b7d-4c1f-9a2e-0d8b4e6f1a73 (resumed)
   reviewer for new threads: model gpt-6.1-sol · effort high
   review time limit: 1800s per round, not counting sleep
