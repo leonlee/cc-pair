@@ -3643,6 +3643,22 @@ async function main(argv: string[]): Promise<number> {
       case "_auto-guardian":
         await runGuardian();
         return 0;
+      case "_claude-session": {
+        // SessionStart supplies the new ID on stdin. Never send the hook payload or print
+        // a brief into Claude's context. A disabled hook or a stopped owner is harmless.
+        const { PAIR_AUTO_ROLE, PAIR_AUTO_CLI, PAIR_AUTO_RUN } = process.env;
+        if (PAIR_AUTO_ROLE !== "author" || PAIR_AUTO_CLI !== "claude" || !PAIR_AUTO_RUN || servedChild) {
+          return 0;
+        }
+        try {
+          const event = JSON.parse(readFileSync(0, "utf8"));
+          if (event.hook_event_name === "SessionStart" && (event.source === "clear" || event.source === "resume")
+              && !event.agent_id && typeof event.session_id === "string") {
+            await autoCall(owner, { action: "claude-session", run: PAIR_AUTO_RUN, root, author: event.session_id });
+          }
+        } catch { /* best effort, like the ID reported by a later brief or review */ }
+        return 0;
+      }
       case "start": {
         if (process.env.PAIR_AUTO_UPGRADE) {
           try { checkOwnTerminal(); } catch (error) { throw new PairError(errorMessage(error)); } // never npm install from inside an agent

@@ -209,6 +209,7 @@ if (reviewer) {
     appendFileSync(join(dir, cli === 'codex' ? 'rollout-2026-12-17T00-00-00-' + conversation + '.jsonl' : conversation + '.jsonl'), JSON.stringify(cli === 'codex' ? total : {type:'fixture'}) + '\\n');
   }
   if (process.env.TEST_SCENARIO === 'hold') setInterval(()=>{},1000);
+  else if (process.env.TEST_SCENARIO === 'switch') await gate('exit');
   else if (process.env.TEST_SCENARIO === 'brief') {
     // The launch's first command, then optionally an edit to the checkout, then exit.
     try { write('brief.out', await call(['brief'])); } catch (error) { write('brief.out', 'FAILED: ' + (error.output || error.message)); }
@@ -1320,6 +1321,50 @@ test("a resumed Claude author keeps the ID it was given, and its prompts never n
   assert.ok(existsSync(f.read("author.bin")), "PAIR_BIN names this run's live wrapper");
   assert.match((await f.command(["status"])).stdout, new RegExp(`author session: ${id} \\(resumed\\)`));
   assert.match((await f.command(["stop"])).stdout, new RegExp(` -- -n fix --resume ${id}$`, "m"));
+});
+
+test("Claude SessionStart follows /clear and /resume without a send, even across a reviewer change", { timeout: 20_000 }, async (t) => {
+  const old = "10f93495-0000-4000-8000-000000000001";
+  const cleared = "0675fb4e-0000-4000-8000-000000000002";
+  const f = fixture(t, { scenario: "switch", reviewerModel: "first", authorArgs: ["--resume", old] });
+  await until(() => existsSync(f.file("author.args.json")), "author started");
+  const args = JSON.parse(f.read("author.args.json"));
+  const [hook] = JSON.parse(args[args.indexOf("--settings") + 1]).hooks.SessionStart;
+  const [handler] = hook.hooks;
+  assert.equal(handler.type, "command");
+  assert.match("clear", new RegExp(hook.matcher));
+  assert.match("resume", new RegExp(hook.matcher));
+  assert.doesNotMatch("fork", new RegExp(hook.matcher));
+  const env = { ...f.env, ...JSON.parse(f.read("author.env.json")), CLAUDE_CODE_SESSION_ID: old };
+  const report = (fields, extra = {}, cwd = f.root) => {
+    const input = JSON.stringify({ hook_event_name: "SessionStart", source: "clear", session_id: cleared, ...fields });
+    const result = spawnSync("/bin/sh", ["-c", handler.command], { input, cwd, env: { ...env, ...extra }, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "", "no hook context or handoff text");
+  };
+  report({}, { PAIR_AUTO_RUN: "stale" });
+  report({}, {}, f.socketDir);
+  report({ agent_id: "child" });
+  report({ hook_event_name: "SessionEnd" });
+  report({ source: "fork" });
+  report({ session_id: "invalid" });
+  assert.equal(authorRecord(f).session, old);
+  report({ source: "resume", session_id: "12222222-0000-4000-8000-000000000003" });
+  assert.equal(authorRecord(f).session, "12222222-0000-4000-8000-000000000003");
+  report({});
+  assert.match((await f.command(["status"])).stdout, new RegExp("author session: " + cleared));
+  assert.equal(authorRecord(f).worked, undefined);
+  assert.equal(authorRecord(f).delivered, undefined);
+  writeFileSync(f.file("exit"), "");
+  assert.equal((await f.completed).code, 0, f.output());
+  assert.ok(f.output().includes("last author session: " + cleared));
+  assert.ok(authorRecord(f).restart.endsWith("--reviewer-model first -- --resume " + cleared));
+  for (const model of ["first", "second"]) {
+    const next = startAgain(f, ["claude", "--resume", "--reviewer-model", model]);
+    assert.equal(next.status, 0, next.stderr);
+    assert.deepEqual(JSON.parse(f.read("author.args.json")).slice(0, 2), ["--resume", cleared]);
+    assert.ok(authorRecord(f).start.includes(model));
+  }
 });
 
 test("pair doesn't name a --continue author's conversation", { timeout: 15_000 }, async (t) => {

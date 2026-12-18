@@ -393,11 +393,17 @@ Pair records the author's conversation so a restart can resume it. The ID is kno
 when pair can set or read it: pair passes `--session-id` to a new Claude conversation, and keeps the
 ID of Claude's `--resume <uuid>` or Codex's `resume <uuid>`. Codex is resumed only by ID, since a
 name, a search or `--last` could pick another directory's conversation. In every other case (a new
-Codex conversation, `--continue`, `--fork-session`, a `--resume` name or search term), the author's
-first `pair brief`, or else its review request, carries the ID its CLI sets for the commands
-it runs, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. The owner accepts it only as a UUID with this run's ID, and the launcher removes
-both variables from the author's inherited environment so a stale value can't be reported. This
-also follows the author through a `/clear`. `--continue` together with `--resume` is refused.
+Codex conversation, `--continue`, `--fork-session`, a `--resume` name or search term), the CLI
+picks the conversation. Both `pair brief` and review requests carry the ID the CLI sets for
+commands it runs, `CLAUDE_CODE_SESSION_ID` or `CODEX_THREAD_ID`. The launcher removes both
+variables from the author's inherited environment. `--continue` together with `--resume` is refused.
+
+The Claude author also gets a synchronous `SessionStart` command hook through `--settings`.
+On `clear` and `resume`, the hook passes the event's `session_id` to the owner even if no
+further pair command runs. A fork could be a background copy, so it is excluded. The owner
+checks the root worktree, run ID and conversation UUID. An identity update alone doesn't
+mark work or claim a handoff was delivered. If hooks are unavailable, `brief` and review
+requests still report the ID.
 
 `author.json` (written atomically, mode 0600, validated on read) keeps the last known ID, how it was
 learned, and a restart command that starts with `cd` to the worktree and drops `--worktree`. It
@@ -427,6 +433,10 @@ latest run that worked (a managed send from the run, a subagent's included, or a
 changed from launch to exit), and `recent`, the latest earlier run whose transcript exists. A run
 that did neither keeps the previous `worked`, so a failed launch or a talk-only run can't hide the
 run that worked; a record from before these fields counts as its own `worked`.
+
+Work is tracked per launch. If a Claude author requests a review, then runs `/clear` and
+exits, the launch's final conversation ID is the new one. A handoff from that launch
+therefore uses the new conversation, which may lack the context from before `/clear`.
 
 `pair start` picks the source before the handoff question: `worked`, else the latest known run with a
 transcript, else the current record for its pointers only. It names a later run with a transcript

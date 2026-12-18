@@ -1969,8 +1969,8 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     } catch (error) { console.error(`pair: warning: couldn't save the handoff for a later start: ${errorMessage(error)}`); }
     return saved;
   };
-  // The author's pair send reports its own conversation (CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID): the only way
-  // to learn it after --continue, a fork or a new Codex session, and it follows the author through a /clear.
+  // The author's brief and review requests report the conversation. Claude's SessionStart hook
+  // also reports switches that might never be followed by another pair command.
   const learnAuthor = (id: unknown, requestedRun: unknown) => {
     if (requestedRun !== run || typeof id !== "string" || !UUID.test(id) || id === authorId) {
       return;
@@ -2017,6 +2017,13 @@ export async function startAuto(options: AutoOptions): Promise<number> {
         return { ok: true, cleanupUnconfirmed: closingGroups.size > 0 };
       }
       if (request.action === "reviewer") return { message: configure(request) };
+      if (request.action === "claude-session") {
+        // An ID change alone neither delivers a handoff nor counts as work.
+        if (options.author === "claude" && request.root === options.root) {
+          learnAuthor(request.author, request.run);
+        }
+        return { ok: true };
+      }
       if (request.action === "review") {
         // Only the root's author is the session's resume identity, whatever ID a subagent reports.
         if (request.root === undefined || request.root === options.root) learnAuthor(request.author, request.run);
@@ -2204,7 +2211,13 @@ export async function startAuto(options: AutoOptions): Promise<number> {
     const authorArgs = options.author === "claude"
       ? [
         ...options.authorArgs, ...(options.session.kind === "new" ? ["--session-id", options.session.id] : []),
-        "--settings", JSON.stringify({ sandbox: { network: { allowUnixSockets: [path] }, filesystem: { allowWrite: [channelGrant] } } }), "--append-system-prompt-file", authorPromptFile,
+        "--settings", JSON.stringify({
+          sandbox: { network: { allowUnixSockets: [path] }, filesystem: { allowWrite: [channelGrant] } },
+          // A fork can be a background copy. Only follow switches in the interactive author.
+          hooks: { SessionStart: [{ matcher: "^(clear|resume)$", hooks: [
+            { type: "command", command: `${shellWord(join(runDir, "bin", "pair"))} _claude-session`, timeout: 5 },
+          ] }] },
+        }), "--append-system-prompt-file", authorPromptFile,
         // A new user turn on every launch, so a resumed conversation whose recorded instructions name an old run's path,
         // or another pairing, gets the current ones.
         `Act as the pair author described in your system instructions. Before anything else, run "$PAIR_BIN" brief and follow what it prints for this launch. Run pair as "$PAIR_BIN" in this launch; an absolute .../auto-*/bin/pair path from an earlier launch no longer exists. In this launch your pair name is ${authorName} and your reviewer is ${reviewerName}: pass --as ${authorName} --to ${reviewerName}, even if earlier instructions in this conversation named others.`,

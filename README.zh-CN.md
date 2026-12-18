@@ -153,6 +153,8 @@ pair start claude --worktree feature/login --resume
 
 pair 为每个 worktree 记录作者对话 ID。启动时还不知道 ID 的话，作者的第一条命令 `pair brief` 或首次审查请求会报告它。作者退出时，pair 会显示已知的 ID 和重启命令。运行 `pair stop` 或在停止后运行 `pair status` 也能看到这些信息。
 
+Claude 担任作者时，pair 会为本次启动添加 [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)。执行 `/clear` 或 `/resume` 后，即使没有再请求审查就退出，pair 也能记录新的对话 ID。更换审查者设置会保留这个 ID。如果 hook 被禁用或记录已经过时，可以用 Claude 退出时显示的 ID 运行 `pair start claude -- --resume <id>`。
+
 带 CLI 的 `pair start claude --resume` 只续接对话，审查者等设置取自这次的命令行，没写的用默认值。引导式启动和上面提到的重启命令会沿用保存的设置，包括通过 `pair reviewer` 做的调整。
 
 如果另一个应用或终端还开着同一条 Codex 对话，先在那里关闭它。`pair stop` 只停止自己管理的进程，检测到对话仍被占用时会提醒你。续接时 pair 会短暂等待，若对话仍被占用，就在启动作者前退出，保留上次的重启命令。关闭对话后重试原命令即可。如果 Codex 已显示 “This conversation is open in another app”，在另一端关闭对话后，回到 Codex 按 `R`。不要删除锁文件。

@@ -278,10 +278,14 @@ Resuming without `--serve-worktrees` also leaves the original grant in place
 ([Channel access](#11-security-considerations)).
 
 Pair records the author's conversation ID for the worktree. It knows the ID at launch for a new
-Claude conversation (pair picks it) and for a resume by ID. Otherwise, for a new Codex conversation,
-`--continue`, `--fork-session`, or a resume by name or search term, the CLI picks the conversation
-and pair learns its ID from `pair brief`, which each launch message tells the author to run first,
-or else from its first review request. Until then, `pair status` shows it as unknown.
+Claude conversation (pair picks it) and for a resume by ID. When the CLI picks the conversation,
+`pair status` shows it as unknown until the author reports it. Both `pair brief` and a review
+request report the current ID.
+
+For a Claude author, pair also adds a [SessionStart hook](https://code.claude.com/docs/en/hooks#sessionstart)
+for this launch only. After `/clear` or `/resume`, it updates the ID even if you exit without
+requesting a review. Changing reviewer settings keeps that ID. If hooks are disabled or the
+record is stale, use `pair start claude -- --resume <id>` with the ID Claude printed on exit.
 
 When the author exits, pair prints the last session ID and a restart command if the ID is
 known. You can also find them with `pair stop` or, once stopped, `pair status`. For example,
