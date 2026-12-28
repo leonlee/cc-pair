@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkoutSince, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeOpenThread, describeSession, duration, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, handoffSource, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, savedHandoff, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped, type OpenThread } from "./auto.js";
 import { codexControlSocket, loadedThreads } from "./daemon.js";
 import { guideStart, guidedArgv, linePrompter, type StartFacts } from "./guide.js";
-import { gitVisible, inRoot, isUncovered, NO_COMMIT, NotCovered, PACK_BYTES, parseSnapshot, type Snapshot, type Snapshots, withSnapshots } from "./snapshot.js";
+import { gitVisible, inRoot, isUncovered, NO_COMMIT, NotCovered, PACK_BYTES, parseSnapshot, type Snapshot, type Snapshots, statInRoot, withSnapshots } from "./snapshot.js";
 
 // The two CLIs pair runs, and the two default participants, named after them.
 const BACKENDS = ["claude", "codex"] as const;
@@ -609,11 +609,13 @@ function archive(channel: string, last: Message): void {
   }
   const keep = autoKeep();
   try {
-    dropSnapshots(channel);
-    if (keep === undefined) {
-      return;
+    try {
+      if (keep !== undefined) {
+        prune(channel, keep);
+      }
+    } finally {
+      dropSnapshots(channel); // even if a thread couldn't be deleted
     }
-    prune(channel, keep);
   } catch (error) {
     // Cleanup is housekeeping. It must never block delivering a result or starting a thread.
     const failure = channelError(channel, error);
@@ -622,7 +624,7 @@ function archive(channel: string, last: Message): void {
   }
 }
 
-function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | "body" | "snapshot">, body: string, capture?: Capture): string {
+function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | "body" | "snapshot">, body: string, captured?: Captured, note: (reason: string) => void = () => {}): string {
   realDirectory(dirname(dirname(dir))); // the channel
   realDirectory(dirname(dir)); // the lane
   const name = `${String(seq).padStart(3, "0")}-${message.type}.md`;
@@ -657,8 +659,7 @@ function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | 
     }
     return finalPath;
   };
-  const captured = capture?.take();
-  if (capture && captured) {
+  if (captured) {
     // A copy is optional: whatever keeps it from being stored, the message goes out without it.
     try {
       const withSnapshot = compose(captured.snapshot);
@@ -668,7 +669,7 @@ function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | 
       place(packName(seq), captured.pack); // first, so a message that names a snapshot has it
       text = withSnapshot;
     } catch (error) {
-      capture.note(errorMessage(error));
+      note(errorMessage(error));
     }
   }
   return place(name, text);
@@ -680,29 +681,77 @@ function packName(seq: number): string {
 
 function send(channel: string, me: Agent, partner: Agent, type: MessageType, body: string, verdict?: Verdict, brainstorm = false, evidence?: AttachedEvidence, capture?: Capture): string {
   if (type === "review") {
-    return sendReview(channel, me, partner, body, verdict);
+    const answered = threadFor(channel, partner, me);
+    const publish = (): string => sendReview(channel, me, partner, body, verdict);
+    return existsSync(answered.lane) ? holdingLane(answered, publish) : publish(); // no lane: it says nothing waits
   }
   const thread = threadFor(channel, me, partner);
+  // Taking a snapshot can last seconds, and another send may get in meanwhile: the thread is read again after it.
+  const before = readyToSend(thread, me, type);
+  const reviewed = type === "request" ? !brainstorm : before[0] !== undefined && kindOf(before[0].status) === "review";
+  const captured = reviewed ? capture?.take() : undefined;
+  mkdirSync(realDirectory(thread.lane), { recursive: true });
+  return holdingLane(thread, () => {
+    const messages = readyToSend(thread, me, type);
+    const state = stateOf(messages);
+    if (type === "request") {
+      if (state.kind === "closed") {
+        archive(channel, state.last);
+      }
+      // Fixed now, so the budget can't differ between the agents' shells or change after a restart. Rounds are whole.
+      const opening = brainstorm ? { status: "brainstorming" as const, budget: Math.ceil(maxRounds()) } : { status: "open" as const };
+      return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening, evidence }, body, captured, capture?.note);
+    }
+    const last = messages[messages.length - 1]; // the review to answer
+    if (last.file !== before[before.length - 1].file) {
+      throw new PairError(`another response was sent and reviewed while this one was prepared; read that review first: pair history ${basename(dirname(last.file))}`);
+    }
+    const status = KINDS[kindOf(last.status)].active;
+    return writeMessage(dirname(last.file), messages.length + 1, { from: me, type, round: last.round + 1, status, evidence }, body, captured, capture?.note);
+  });
+}
+
+const LANE_WAIT_MS = 5000; // a send holds its lane for milliseconds
+
+/**
+ * Runs `publish`, from its look at whose turn it is to the message in place, while no other send writes to the lane.
+ * A lock is never taken over: a stopped or slow send looks like a killed one, and would go on to overwrite a message.
+ */
+function holdingLane<T>(thread: Thread, publish: () => T): T {
+  const lock = join(realDirectory(thread.lane), ".sending");
+  for (const deadline = Date.now() + LANE_WAIT_MS; ;) {
+    try {
+      writeChannelFile(lock, "", constants.O_EXCL);
+      break;
+    } catch (error) {
+      if (!hasCode(error, "EEXIST")) {
+        throw error;
+      }
+    }
+    if (Date.now() > deadline) {
+      const since = lstatSync(lock, { throwIfNoEntry: false })?.mtime.toISOString() ?? "just now";
+      throw new PairError(`nothing was sent: another pair send has held this lane since ${since}. Try again. If no pair send is running here, a killed one left ${lock}: delete it first`);
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); // send is synchronous
+  }
+  try {
+    return publish();
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+/** The thread's messages, if a request or response can be sent there now. */
+function readyToSend(thread: Thread, me: Agent, type: "request" | "response"): Message[] {
   const messages = listMessages(thread);
   const state = stateOf(messages);
-  if (type === "request") {
-    if (state.kind === "awaiting-review" || state.kind === "awaiting-response") {
-      throw new PairError(`a review thread to ${thread.reviewer} is already open (${state.kind}); finish it first, or stop the agents and manually run pair reset --as ${me} to back up and clear this lane`);
-    }
-    if (state.kind === "closed") {
-      archive(channel, state.last);
-    }
-    // Fixed now, so the budget can't differ between the agents' shells or change after a restart. Rounds are whole.
-    const opening = brainstorm ? { status: "brainstorming" as const, budget: Math.ceil(maxRounds()) } : { status: "open" as const };
-    return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening, evidence }, body, brainstorm ? undefined : capture);
-  }
-  if (state.kind !== "awaiting-response") {
+  if (type === "response" && state.kind !== "awaiting-response") {
     throw new PairError(`cannot send response: no open review from ${thread.reviewer} (thread is ${state.kind})`);
   }
-  const round = state.last.round + 1;
-  const kind = kindOf(state.last.status);
-  const status = KINDS[kind].active;
-  return writeMessage(dirname(state.last.file), messages.length + 1, { from: me, type, round, status, evidence }, body, kind === "review" ? capture : undefined);
+  if (type === "request" && (state.kind === "awaiting-review" || state.kind === "awaiting-response")) {
+    throw new PairError(`a review thread to ${thread.reviewer} is already open (${state.kind}); finish it first, or stop the agents and manually run pair reset --as ${me} to back up and clear this lane`);
+  }
+  return messages;
 }
 
 function sendReview(channel: string, me: Agent, partner: Agent, body: string, verdict?: Verdict): string {
@@ -905,14 +954,22 @@ function countFiles(count: number): string {
   return `${count} ${count === 1 ? "file" : "files"}`;
 }
 
-/** What changed, for the == next: line: since the last review, for a reviewer; since the approved files were sent, for the author. */
+/**
+ * What changed, for the == next: line: since the last review, for a reviewer; since the approved files were sent, for
+ * the author. Only pair writes that line, so no error's text goes there: it may name a file, and a name can say anything.
+ */
 function changesNote({ state, earlier }: Pending, root: string): string {
   const { last } = state;
   const submissions = [...earlier, last].filter((message) => message.type !== "review");
   const current = submissions.at(-1);
-  // Nothing was recorded, as without Git or from an older pair: say nothing rather than guess.
-  if (kindOf(last.status) !== "review" || !current?.snapshot || state.kind === "awaiting-response" || last.status === "escalated") {
+  if (kindOf(last.status) !== "review" || !current || state.kind === "awaiting-response" || last.status === "escalated") {
     return "";
+  }
+  if (!current.snapshot) {
+    // Nothing was ever recorded, as without Git or from an older pair: say nothing rather than guess.
+    return !submissions.some((message) => message.snapshot) ? ""
+      : state.kind === "closed" ? `pair has no copy of the files sent in round ${current.round} to compare the checkout with; `
+      : "pair has no copy of the files sent in this round, so it can't show what changed; ";
   }
   const id = basename(dirname(last.file));
   try {
@@ -933,13 +990,13 @@ function changesNote({ state, earlier }: Pending, root: string): string {
       try {
         const since = snapshots.changed(tree, snapshots.live().tree);
         drift = since === 0 ? "" : `the checkout has changed since this was sent, in ${countFiles(since)}; `;
-      } catch (error) {
-        drift = `pair can't check whether the checkout changed since this was sent (${oneLine(errorMessage(error))}); `;
+      } catch {
+        drift = "pair can't check whether the checkout changed since this was sent; ";
       }
       return `${changed}${drift}`;
     });
-  } catch (error) {
-    return `pair can't show what changed (${oneLine(errorMessage(error))}); `;
+  } catch {
+    return `pair can't show what changed (pair diff ${id} says why); `;
   }
 }
 
@@ -1037,17 +1094,14 @@ function diffThread(channel: string, root: string, options: { query?: string; sc
         : previous ? [storedTree(previous, snapshots).tree, tree, `${sent(previous)} → ${sent(current)}`]
         : [base, tree, `the last commit when round ${current.round} was sent → ${sent(current)} (not in it: changes already committed)`];
       const count = snapshots.changed(from, to);
-      const shown = count === 0 ? "" : snapshots.diff(from, to, options).toString("utf8").trimEnd();
+      const shown = count === 0 ? "" : snapshots.diff(from, to, options).toString("utf8").replace(/\n$/, "");
       return [
         `== pair diff ${id} · ${title} · ${count === 0 ? "no files differ" : `${countFiles(count)} ${count === 1 ? "differs" : "differ"}`} ==`,
         ...(shown ? [shown] : count > 0 ? ["(none of them under the given paths)"] : []),
       ].join("\n");
     });
   } catch (error) {
-    if (error instanceof NotCovered) {
-      throw new PairError(`can't show the diff of thread ${id}: ${error.message}`);
-    }
-    throw error;
+    throw new PairError(`can't show the diff of thread ${id}: ${oneLine(errorMessage(error))}`);
   }
 }
 
@@ -1127,7 +1181,7 @@ function fingerprint(root: string): Fingerprint {
     const full = inRoot(root, path);
     hash.update(path).update("\0");
     try {
-      const stats = lstatSync(full, { throwIfNoEntry: false });
+      const stats = statInRoot(root, path);
       if (!stats) {
         hash.update("missing");
       } else if (isUncovered(root, path, stats)) {

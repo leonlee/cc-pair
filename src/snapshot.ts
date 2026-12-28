@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync } from "node:fs";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, type Stats } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 
@@ -45,14 +45,15 @@ function headCommit(git: (args: string[]) => Buffer): string {
 }
 
 /**
- * HEAD's commit, and every path that differs from it or is untracked and not ignored, sorted by its bytes. Untracked
- * files in ownDirs (pair's own) are left out, matched by file identity: Git may spell a directory differently (case,
- * Unicode normalization) from the configured path. Tracked changes always count.
+ * HEAD's commit, and every path where the worktree differs from it (or from the index, to update a copy of that) or
+ * that is untracked and not ignored, sorted by its bytes. Untracked files in ownDirs (pair's own) are left out,
+ * matched by file identity: Git may spell a directory differently (case, Unicode normalization) from the configured
+ * path. Tracked changes always count.
  *
  * `deleted` holds the paths, as hex, that Git counts as gone. Something may still be there, and isn't the user's
  * change: a file taken out of the index and ignored, or one reached through a link that replaced its directory.
  */
-export function gitVisible(git: (args: string[]) => Buffer, root: string, ownDirs: string[]): { head: string; paths: Buffer[]; deleted: Set<string> } {
+export function gitVisible(git: (args: string[]) => Buffer, root: string, ownDirs: string[], since: "HEAD" | "index" = "HEAD"): { head: string; paths: Buffer[]; deleted: Set<string> } {
   const head = headCommit(git);
   const identity = (dir: string | Buffer): string | undefined => {
     try {
@@ -91,7 +92,7 @@ export function gitVisible(git: (args: string[]) => Buffer, root: string, ownDir
   }
   const listed = new Map<string, Buffer>(); // by the path's bytes
   const deleted = new Set<string>();
-  const changes = splitNul(git(["diff", head, "--name-status", "-z", "--no-renames"])); // STATUS, PATH, STATUS, PATH, …
+  const changes = splitNul(git(["diff", ...(since === "HEAD" ? [head] : []), "--name-status", "-z", "--no-renames"])); // STATUS, PATH, STATUS, PATH, …
   for (let index = 0; index + 1 < changes.length; index += 2) {
     const key = changes[index + 1].toString("hex");
     listed.set(key, changes[index + 1]);
@@ -109,6 +110,18 @@ export function gitVisible(git: (args: string[]) => Buffer, root: string, ownDir
 
 export function inRoot(root: string, path: Buffer): Buffer {
   return Buffer.concat([Buffer.from(`${root}${sep}`), path]);
+}
+
+/** What is at a path Git listed, if anything. */
+export function statInRoot(root: string, path: Buffer): Stats | undefined {
+  try {
+    return lstatSync(inRoot(root, path), { throwIfNoEntry: false });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") { // a file replaced its directory
+      return undefined;
+    }
+    throw error;
+  }
 }
 
 /**
@@ -159,10 +172,10 @@ export interface Snapshots {
  * .git or changed in it, beyond file times git renews on what it reads, so this works where .git is read-only. A
  * stored pack never becomes an object directory: git copies it into the scratch one, checking every object's hash.
  *
- * A snapshot is HEAD plus the files Git shows as changed or untracked, stored the way git add would store them
- * (line endings included), so committing exactly those files gives the same tree. pair runs no hook, no filter
- * driver, no fsmonitor and no external diff for it: a changed file that needs a filter driver, such as Git LFS's,
- * makes the snapshot unavailable.
+ * A snapshot is the tree git add -A would leave to commit: the index, plus the files that changed since they were
+ * staged or are untracked, stored the way git add would store them (line endings included). pair runs no hook, no
+ * filter driver, no fsmonitor and no external diff for it: a file it has to store that needs a filter driver, such as
+ * Git LFS's, makes the snapshot unavailable.
  */
 export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshots: Snapshots) => T): T {
   const scratch = mkdtempSync(join(tmpdir(), "pair-snapshot-")); // 0700
@@ -191,6 +204,10 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
       }
       if (result.error || result.status !== 0) {
         const detail = result.error?.message ?? result.stderr.toString("utf8").trim().split("\n")[0].slice(0, 300);
+        const [, path, driver] = /^fatal: (.*): clean filter '(.*)' failed$/.exec(detail) ?? [];
+        if (driver !== undefined) {
+          throw new NotCovered(`${path} needs the Git filter ${driver}, which pair doesn't run (if you didn't change that file, run git status and it may clear)`);
+        }
         throw new NotCovered(`git ${command} failed${detail ? `: ${detail}` : ""}`);
       }
       // Git also warns where it can't renew a split index's file times, as with .git read-only: that skips nothing.
@@ -202,8 +219,8 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
     };
 
     headCommit(git); // first, so a directory without Git gets that reason
-    // Filter drivers are commands from the user's configuration. Blanked, git add stores a file as it is, so the
-    // changed files that would need one are refused below.
+    // Filter drivers are commands from the user's configuration. Blanked but required, git fails wherever it would
+    // run one: to store a file, or to tell whether a touched one changed.
     let drivers: string[] = [];
     try {
       drivers = splitNul(git(["config", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process)$"]))
@@ -214,7 +231,7 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
     if (drivers.some((driver) => driver.includes("="))) {
       throw new NotCovered("a Git filter's name has a = in it, so pair can't turn it off");
     }
-    config = [...config, ...drivers.flatMap((driver) => ["clean=", "process=", "required=false"].flatMap((value) => ["-c", `filter.${driver}.${value}`]))];
+    config = [...config, ...drivers.flatMap((driver) => ["clean=", "process=", "required=true"].flatMap((value) => ["-c", `filter.${driver}.${value}`]))];
 
     const gitPath = (name: string): string => resolve(root, git(["rev-parse", "--git-path", name]).toString("utf8").replace(/\r?\n$/, ""));
     const index = gitPath("index");
@@ -224,19 +241,19 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
     stores = { GIT_OBJECT_DIRECTORY: objects, GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates ? `${repository}${process.platform === "win32" ? ";" : ":"}${alternates}` : repository };
 
     const capture = (): Snapshot => {
-      // git diff saves the file times it refreshed, locking the index a running git command may need: let it have a
-      // copy. The copy is dated before the original, since git compares the content only of files at least as new as
-      // its index: in a newer copy, an edit from the moment the original was written would go unseen.
-      const listing = join(scratch, "listing");
-      copyFileSync(index, listing);
+      // A copy of the index, which holds what the worktree can't show: a mode with core.fileMode off, a file staged
+      // through a filter. It is dated before the original, since git compares the content only of files at least as
+      // new as its index: in a newer copy, an edit from the moment the original was written would go unseen.
+      const env = { GIT_INDEX_FILE: join(scratch, "index") };
+      copyFileSync(index, env.GIT_INDEX_FILE);
       const { atime, mtimeMs } = statSync(index);
-      utimesSync(listing, atime, new Date(Math.floor(mtimeMs) - 1));
-      const { head, paths, deleted } = gitVisible((args) => git(args, { env: { GIT_INDEX_FILE: listing }, complete: true }), root, [...ownDirs, scratch]);
+      utimesSync(env.GIT_INDEX_FILE, atime, new Date(Math.floor(mtimeMs) - 1));
+      const { head, paths, deleted } = gitVisible((args) => git(args, { env, complete: true }), root, [...ownDirs, scratch], "index");
       let bytes = 0;
       const gone: Buffer[] = [];
       const present: Buffer[] = [];
       for (const path of paths) {
-        const stats = lstatSync(inRoot(root, path), { throwIfNoEntry: false });
+        const stats = statInRoot(root, path);
         if (stats && isUncovered(root, path, stats)) {
           throw new NotCovered(`${path.toString()} is a nested repository or another kind of file pair can't cover`);
         }
@@ -251,18 +268,6 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
         }
       }
       const list = (items: Buffer[]): Buffer => Buffer.concat(items.flatMap((path) => [path, Buffer.from("\0")]));
-      if (drivers.length > 0 && present.length > 0) {
-        const attributes = splitNul(git(["check-attr", "-z", "--stdin", "filter"], { input: list(present) }));
-        for (let index = 0; index + 2 < attributes.length; index += 3) {
-          const driver = attributes[index + 2].toString("utf8");
-          if (drivers.includes(driver)) {
-            throw new NotCovered(`${attributes[index].toString()} needs the Git filter ${driver}, which pair doesn't run`);
-          }
-        }
-      }
-      // From HEAD, not from that copy: a staged edit that the worktree no longer has isn't in it.
-      const env = { GIT_INDEX_FILE: join(scratch, "index") };
-      git(["read-tree", head], { env });
       git(["update-index", "--force-remove", "-z", "--stdin"], { env, input: list(gone) }); // without a look at the worktree
       git(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { env, input: list(present) });
       const id = (output: Buffer): string => output.toString("utf8").trim();

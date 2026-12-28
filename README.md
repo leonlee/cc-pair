@@ -783,17 +783,18 @@ last approval: 2026-12-28T13-21-15-775Z-3269cc · claude-to-codex · 2026-12-28T
 Committing the approved files leaves it matching. Any later change counts, new work and a merge
 included. It's information only: pair doesn't block anything.
 
-The copy is the last commit plus every changed or untracked file that isn't ignored, as Git would
-commit it. pair stores the changed files' content in the thread's directory, so
+The copy is what `git add -A` would leave to commit: the last commit plus every changed or untracked
+file that isn't ignored. pair stores the changed files' content in the thread's directory, so
 untracked files with secrets SHOULD be ignored by Git. It keeps the copies of open threads
 and of the latest approval, and empties the others when a thread finishes, an escalated one's
 included; `pair reset` moves a thread's copies into its backup. Set `PAIR_NO_SNAPSHOT` to turn this off.
 
 pair adds and changes nothing in `.git` for it (Git may renew file times there) and runs no Git hook,
 filter or external diff. It sends the message without a copy, and says why, with a submodule, with
-assume-unchanged or skip-worktree files, with a nested repository, when a changed file needs a Git
-filter such as LFS, when Git can't read part of the worktree, when the changes are over 64 MiB
-(16 MiB compressed), when the copy can't be stored, or when Git takes over 30 seconds. Without a commit
+assume-unchanged or skip-worktree files, with a nested repository, when a changed file that isn't staged
+needs a Git filter such as LFS, when Git can't read part of the worktree, when the files to read are
+over 64 MiB or the copy over 16 MiB compressed, when the copy can't be stored, or when Git takes over
+30 seconds. If it names a filter for a file you didn't change, `git status` usually clears that. Without a commit
 there's nothing to compare, and nothing is said.
 
 <a id="5-worktrees"></a>

@@ -12,8 +12,10 @@
   the approval arrives. Nothing is blocked.
 - The copies hold the content of changed and untracked files that aren't ignored. They stay in the
   channel for open threads and the latest approval only. Set `PAIR_NO_SNAPSHOT` to turn them off. With
-  a submodule, or when a changed file needs a Git filter such as LFS, the message is sent without
+  a submodule, or when an unstaged change needs a Git filter such as LFS, the message is sent without
   one, and `pair send` says why.
+- Two `pair send` commands at once can no longer open two threads in one lane or overwrite each other's
+  message: the later one is refused.
 
 ## 0.13.3 (2026-12-18)
 
