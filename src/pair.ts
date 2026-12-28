@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkoutSince, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeOpenThread, describeSession, duration, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, handoffSource, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, savedHandoff, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped, type OpenThread } from "./auto.js";
 import { codexControlSocket, loadedThreads } from "./daemon.js";
 import { guideStart, guidedArgv, linePrompter, type StartFacts } from "./guide.js";
-import { gitVisible, inRoot, isUncovered, NO_COMMIT, NotCovered, PACK_BYTES, parseSnapshot, type Snapshot, type Snapshots, statInRoot, withSnapshots } from "./snapshot.js";
+import { gitVisible, inRoot, isUncovered, NO_COMMIT, NotCovered, PACK_BYTES, parseSnapshot, type Snapshot, type Snapshots, statInRoot, TooLong, withSnapshots } from "./snapshot.js";
 
 // The two CLIs pair runs, and the two default participants, named after them.
 const BACKENDS = ["claude", "codex"] as const;
@@ -1078,7 +1078,7 @@ function threadToDiff(channel: string, query: string | undefined, scope: Thread 
 }
 
 /** pair diff: between the last two submissions while the reviewer has the turn, else from the last one to the checkout. */
-function diffThread(channel: string, root: string, options: { query?: string; scope?: Thread; stat: boolean; paths: string[] }): string {
+function diffThread(channel: string, root: string, options: { query?: string; scope?: Thread; stat: boolean; full: boolean; paths: string[] }): string {
   const { id, messages } = channelAccess(channel, () => threadToDiff(channel, options.query, options.scope));
   if (kindOf(messages[0].status) !== "review") {
     throw new PairError(`thread ${id} is a brainstorm: it has no files to compare`);
@@ -1094,11 +1094,19 @@ function diffThread(channel: string, root: string, options: { query?: string; sc
         : previous ? [storedTree(previous, snapshots).tree, tree, `${sent(previous)} → ${sent(current)}`]
         : [base, tree, `the last commit when round ${current.round} was sent → ${sent(current)} (not in it: changes already committed)`];
       const count = snapshots.changed(from, to);
-      const shown = count === 0 ? "" : snapshots.diff(from, to, options).toString("utf8").replace(/\n$/, "");
-      return [
-        `== pair diff ${id} · ${title} · ${count === 0 ? "no files differ" : `${countFiles(count)} ${count === 1 ? "differs" : "differ"}`} ==`,
-        ...(shown ? [shown] : count > 0 ? ["(none of them under the given paths)"] : []),
-      ].join("\n");
+      const header = `== pair diff ${id} · ${title} · ${count === 0 ? "no files differ" : `${countFiles(count)} ${count === 1 ? "differs" : "differ"}`} ==`;
+      if (count === 0) {
+        return header;
+      }
+      const read = (stat: boolean): string => snapshots.diff(from, to, { ...options, stat }).toString("utf8").replace(/\n$/, "");
+      try {
+        return `${header}\n${read(options.stat) || "(none of them under the given paths)"}`;
+      } catch (error) {
+        if (!(error instanceof TooLong) || options.stat || options.full) {
+          throw error;
+        }
+        return `${header}\n(over 32 KiB, so this only lists the files: pair diff ${id} -- PATH shows some of them, and --full everything)\n${read(true)}`;
+      }
     });
   } catch (error) {
     throw new PairError(`can't show the diff of thread ${id}: ${oneLine(errorMessage(error))}`);
@@ -3547,7 +3555,7 @@ const USAGE = `usage:
   pair wait --as NAME [--timeout seconds]             (prints "no message … yet" on timeout)
   pair status [--json]
   pair history [thread-id]                            (list finished threads, or show any thread)
-  pair diff [thread-id] [--stat] [-- PATH...]         (what changed since the last review, or since the last approval)
+  pair diff [thread-id] [--stat] [--full] [-- PATH...]  (what changed since the last review, or since the last approval)
   pair clean --keep N                                 (delete all but the N newest finished threads)
   pair reset [--as NAME] [--dry-run]                  (back up pending lanes; --as selects their author, default: all)
   pair init
@@ -3744,13 +3752,16 @@ With no argument, list finished threads, newest first. With THREAD (any unique p
 id), print that thread's messages, including a thread still open in this worktree. It covers this worktree and the repository's other existing
 worktrees (git worktree list), whose threads are marked with their path; their channels are found
 with this shell's PAIR_HOME.`,
-  diff: `usage: pair diff [THREAD] [--stat] [-- PATH...]
+  diff: `usage: pair diff [THREAD] [--stat] [--full] [-- PATH...]
 
 Show what changed around a review, as a diff. While a message waits for review: from the files sent
 in the previous round to the ones sent now, or in round 1 from the last commit, so changes already
 committed aren't in it. While the author owes a response, and after an approval: from the files last
 sent to the checkout now. THREAD is any unique part of a thread id in this worktree; without it,
 pair takes the open review, else the latest approval.
+
+A diff over 32 KiB, about 8,000 tokens, isn't printed: pair lists its files instead, the first 200 of
+them. Name some after --, or pass --full.
 
 Each pair send request and pair send response of a review records the files Git shows: the last
 commit, plus every changed or untracked file that isn't ignored. The copy stays in the thread, and
@@ -3760,6 +3771,7 @@ such as LFS, or when the changes are too large; the message is still sent.
 
 options:
   --stat                       list the files with their line counts instead
+  --full                       lift both limits, up to 4 MiB
   -- PATH...                   only these files or directories, relative to the worktree's root`,
   clean: `usage: pair clean --keep N
 
@@ -3822,7 +3834,7 @@ options:
   -v, --verbose                show full command lines`,
 };
 
-const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" }, handoff: { type: "string" }, stat: { type: "boolean" } } as const;
+const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" }, handoff: { type: "string" }, stat: { type: "boolean" }, full: { type: "boolean" } } as const;
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
@@ -3869,6 +3881,9 @@ async function main(argv: string[]): Promise<number> {
   }
   if (values.stat && command !== "diff") {
     throw new PairError("--stat is only supported by pair diff");
+  }
+  if (values.full && command !== "diff") {
+    throw new PairError("--full is only supported by pair diff");
   }
   if (values.to !== undefined && command !== "send") {
     throw new PairError("--to is only supported by pair send");
@@ -4320,7 +4335,7 @@ async function main(argv: string[]): Promise<number> {
           throw new PairError("pair diff takes one thread; put paths after --, as in pair diff -- src");
         }
         const scope = managedReviewer ? assignedLane(channel) : process.env.PAIR_AUTO_ROLE === "author" ? sessionLane(agent()) : undefined;
-        console.log(forTerminal(diffThread(channel, root, { query: threads[0], scope, stat: values.stat ?? false, paths: passthrough })));
+        console.log(forTerminal(diffThread(channel, root, { query: threads[0], scope, stat: values.stat ?? false, full: values.full ?? false, paths: passthrough })));
         return 0;
       }
       case "clean":

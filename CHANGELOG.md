@@ -7,6 +7,7 @@
   compared with the previous one even after a commit, amend or rebase. The last line of the
   reviewer's `pair wait` says how many files changed and names the command. A managed Claude
   reviewer, which can't run git, may run it. `--stat` lists the files, and `-- PATH...` narrows it.
+  A diff over 32 KiB is only listed, to save the reader's tokens, unless you pass `--full`.
 - `pair status` shows the latest approval and whether the checkout still has the files it was given
   for (`lastApproval` in `--json`). Committing them keeps it matching. The author sees the same when
   the approval arrives. Nothing is blocked.

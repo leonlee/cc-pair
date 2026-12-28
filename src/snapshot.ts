@@ -5,6 +5,8 @@ import { join, resolve, sep } from "node:path";
 
 /** What Git shows of a worktree, as pair can't record it: the message says why. */
 export class NotCovered extends Error {}
+/** Git printed more than pair reads. */
+export class TooLong extends NotCovered {}
 export const NO_COMMIT = "this worktree has no commit yet, or isn't a git repository";
 
 /** The files a request or response was sent with: a Git tree, and the tree of the commit it was made on. */
@@ -12,7 +14,9 @@ export interface Snapshot { tree: string; base: string }
 
 export const PACK_BYTES = 16 * 1024 * 1024; // one snapshot's stored file at most, written and read
 const CHANGED_BYTES = 64 * 1024 * 1024; // changed and untracked bytes a snapshot reads at most
-const DIFF_BYTES = 4 * 1024 * 1024; // a diff pair prints at most
+const DIFF_BYTES = 4 * 1024 * 1024; // a diff pair prints at most, when asked for all of it
+const READABLE_BYTES = 32 * 1024; // and otherwise: about 8,000 tokens, which an agent then carries for the rest of its turn
+const LISTED_FILES = 200;
 const LIST_BYTES = 64 * 1024 * 1024;
 const TOTAL_MS = 30_000; // for one whole capture or comparison, so a slow git never holds up a message for longer
 const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -163,8 +167,11 @@ export interface Snapshots {
   load(pack: Buffer): void;
   /** How many files differ between two trees. */
   changed(from: string, to: string): number;
-  /** Their diff, or per-file counts, for all files or the given paths, relative to the worktree's root. */
-  diff(from: string, to: string, options: { stat: boolean; paths: string[] }): Buffer;
+  /**
+   * Their diff, or per-file counts, for all files or the given paths, relative to the worktree's root. Unless `full`,
+   * a long diff throws TooLong, and long counts are cut.
+   */
+  diff(from: string, to: string, options: { stat: boolean; full: boolean; paths: string[] }): Buffer;
 }
 
 /**
@@ -200,7 +207,7 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
         throw new NotCovered(`git took longer than ${TOTAL_MS / 1000}s`);
       }
       if (code === "ENOBUFS") {
-        throw new NotCovered(`git ${command} printed more than ${max} bytes`);
+        throw new TooLong(`git ${command} printed more than ${max} bytes`);
       }
       if (result.error || result.status !== 0) {
         const detail = result.error?.message ?? result.stderr.toString("utf8").trim().split("\n")[0].slice(0, 300);
@@ -280,10 +287,10 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
       pack: ({ tree, base }) => git(["pack-objects", "--revs", "--stdout", "-q"], { input: `${tree}\n^${base}\n`, max: PACK_BYTES }),
       load: (pack) => { git(["index-pack", "--stdin"], { input: pack }); },
       changed: (from, to) => splitNul(git(["diff-tree", "-r", "-z", "--name-only", "--no-renames", from, to])).length,
-      diff: (from, to, { stat, paths }) => git([
+      diff: (from, to, { stat, full, paths }) => git([
         "diff-tree", "-r", "--no-renames", "--no-ext-diff", "--no-textconv", "--no-color",
-        ...(stat ? ["--stat=500", "--stat-graph-width=20"] : ["-p"]), from, to, "--", ...paths,
-      ], { max: DIFF_BYTES }),
+        ...(stat ? ["--stat=500", "--stat-graph-width=20", ...(full ? [] : [`--stat-count=${LISTED_FILES}`])] : ["-p"]), from, to, "--", ...paths,
+      ], { max: stat || full ? DIFF_BYTES : READABLE_BYTES }),
     });
   } finally {
     rmSync(scratch, { recursive: true, force: true });

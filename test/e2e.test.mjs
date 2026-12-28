@@ -2576,6 +2576,7 @@ test("each review round keeps the files it was sent with: pair diff shows what c
   // The managed reviewer may run it, on its own thread.
   assert.match(ok(["diff"], undefined, { PAIR_AUTO_ROLE: "reviewer", PAIR_AGENT: "codex", PAIR_AUTO_MESSAGE: join(realpathSync(env.PAIR_HOME), readdirSync(env.PAIR_HOME)[0], "claude-to-codex", id, "003-response.md") }), /round 1 → files sent in round 2/);
   assert.match(run(["status", "--stat"]).out, /--stat is only supported by pair diff/);
+  assert.match(run(["status", "--full"]).out, /--full is only supported by pair diff/);
 });
 
 test("an approval says whether the checkout still has the files it was given for, through a commit", () => {
@@ -3081,6 +3082,38 @@ test("deleting stored files leaves the thread's finish time alone at every momen
   review("approve");
   next("claude");
   assert.equal(readFileSync(victim, "utf8"), "kept\n");
+});
+
+test("pair diff lists the files of a long diff instead of filling the reader's context with it", () => {
+  const { root, ok, write, author, threadOf } = repository();
+  const limit = 32 * 1024;
+  write("a.txt", "one\nTWO\nthree\n");
+  write("long.txt", "0123456789abcde\n".repeat(1900)); // 17 bytes a line in a diff: 32300
+  const id = threadOf(author("request"));
+  const fits = ok(["diff"]);
+  assert.match(fits, /\+0123456789abcde/);
+  assert.ok(fits.length > 32000 && fits.length < limit + 200, `${fits.length}`);
+  write("a.txt", "one\n2\nthree\n");
+  write("long.txt", "x".repeat(limit));
+  ok(["send", "review", "--as", "codex", "--verdict", "changes", "-"], "x");
+  const listed = ok(["diff"]);
+  assert.match(listed, new RegExp(`^== pair diff ${id} · .* · 2 files differ ==\n\\(over 32 KiB, so this only lists the files: pair diff ${id} -- PATH shows some of them, and --full everything\\)\n a\\.txt +\\| +2 [+]-\n long\\.txt +\\| .*\n 2 files changed, `));
+  assert.ok(listed.length < 600);
+  assert.match(ok(["diff", id, "--", "a.txt"]), /\+2\n/, "a path that fits is shown");
+  assert.match(ok(["diff", "--", "long.txt"]), /only lists the files/, "one that doesn't isn't");
+  assert.match(ok(["diff", "--full"]), /\+2\n[^]*\+x{32768}\n/);
+  assert.match(ok(["diff", "--full", "--", "long.txt"]), /\+x{32768}\n/);
+  // Nor does a list of very many files.
+  mkdirSync(join(root, "many"));
+  for (let i = 0; i < 300; i++) {
+    write(`many/${i}.txt`, `${"line\n".repeat(40)}`);
+  }
+  for (const args of [["diff"], ["diff", "--stat"]]) {
+    const many = ok(args);
+    assert.equal(many.match(/^ \S+ +\| /gm).length, 200);
+    assert.match(many, /\n \.\.\.\n 302 files changed, /);
+  }
+  assert.equal(ok(["diff", "--stat", "--full"]).match(/^ \S+ +\| /gm).length, 302);
 });
 
 test("pair diff asks for a thread when several reviews are open, and leaves pair's own files out", () => {

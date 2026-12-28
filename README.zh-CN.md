@@ -358,7 +358,10 @@ EOF
 pair diff                     # 正在进行的审查；没有则用最近一次批准
 pair diff --stat              # 只列出文件和行数
 pair diff 3269cc -- src test  # 指定线程，只看这些路径（相对于 worktree 根目录）
+pair diff --full              # 输出全部，最多 4 MiB
 ```
+
+diff 超过 32 KiB（约 8,000 token）时，pair 不输出内容，只列出文件（最多 200 个），避免大改动不小心占满代理的上下文。这时指定要看的路径，或加 `--full`。
 
 | 线程状态 | `pair diff` 比较的内容 |
 |---|---|
@@ -414,7 +417,7 @@ pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evid
 pair test <command>
 pair wait --as NAME [--timeout seconds]
 pair status [--json]
-pair diff [thread-id] [--stat] [-- PATH...]
+pair diff [thread-id] [--stat] [--full] [-- PATH...]
 pair history [thread-id]
 pair clean --keep N
 pair reset [--as NAME] [--dry-run]

@@ -332,7 +332,8 @@ an approval checked against the checkout. Designed in brainstorm thread
   lasting mark: the statement is about content, and comparing endpoints can't see an undone edit.
 - **Reporting.** `pair wait` puts counts on the `== next:` line, the only one after the message that a
   message can't imitate, and leaves the diff to a command. That's one tool call for the reviewer
-  instead of a diff of unknown size in every delivery. Error text stays off that line, since it can
+  instead of a diff of unknown size in every delivery. What a tool prints stays in an agent's context
+  for the rest of its turn, so a diff over 32 KiB (about 8,000 tokens) becomes a list of its files. Error text stays off that line, since it can
   name a file, and a file's name can say anything; `pair diff` prints it.
 - **Races.** A send holds its lane, with an exclusively created `.sending` file, from its look at
   whose turn it is until the message is in place. Of two sends at once, the later one is refused

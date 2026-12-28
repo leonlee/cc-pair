@@ -764,7 +764,11 @@ response arrives, the last line of `pair wait` says how much changed and names t
 pair diff                     # the open review, else the latest approval
 pair diff --stat              # its files with their line counts
 pair diff 3269cc -- src test  # one thread, only these paths, relative to the worktree's root
+pair diff --full              # everything, up to 4 MiB
 ```
+
+A diff over 32 KiB, about 8,000 tokens, isn't printed: pair lists its files instead, up to 200 of them,
+so a large change can't fill an agent's context by accident. Name the paths to read, or pass `--full`.
 
 | Where the thread stands | What `pair diff` compares |
 |---|---|
@@ -860,7 +864,7 @@ pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evid
 pair test <command>          # run a check and record its result for send --evidence
 pair wait --as NAME [--timeout seconds]   # default 540; prints "no message … yet"
 pair status [--json]
-pair diff [thread-id] [--stat] [-- PATH...]   # what changed since the last review or approval
+pair diff [thread-id] [--stat] [--full] [-- PATH...]   # what changed since the last review or approval
 pair history [thread-id]     # finished threads in this repository's worktrees, or one by any part of its id
 pair clean --keep N          # delete all but the N newest finished threads
 pair reset [--as NAME] [--dry-run]
