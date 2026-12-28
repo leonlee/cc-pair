@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- `pair diff` shows what changed since the last review. Each `pair send request` and
+  `pair send response` of a review now keeps a copy of the files Git shows, so a later round can be
+  compared with the previous one even after a commit, amend or rebase. The last line of the
+  reviewer's `pair wait` says how many files changed and names the command. A managed Claude
+  reviewer, which can't run git, may run it. `--stat` lists the files, and `-- PATH...` narrows it.
+- `pair status` shows the latest approval and whether the checkout still has the files it was given
+  for (`lastApproval` in `--json`). Committing them keeps it matching. The author sees the same when
+  the approval arrives. Nothing is blocked.
+- The copies hold the content of changed and untracked files that aren't ignored. They stay in the
+  channel for open threads and the latest approval only. Set `PAIR_NO_SNAPSHOT` to turn them off. With
+  a submodule, or when a changed file needs a Git filter such as LFS, the message is sent without
+  one, and `pair send` says why.
+
 ## 0.13.3 (2026-12-18)
 
 - Claude authors now keep the right conversation after `/clear` or `/resume`, even if

@@ -36,6 +36,7 @@ pair start codex
 - **头脑风暴**：在还没有设计时先讨论思路，轮数固定，最后给出选项和待决定事项。
 - **并行工作**：子代理在各自的 worktree 里各跑一套审查流程，最多同时 N 个审查。
 - **测试证据**：`pair test` 记录检查结果和代码状态的指纹，审查者可以直接采信，不必重跑（[§6.4](#64-测试证据)）。
+- **两轮之间的改动**：`pair diff` 显示上次审查之后改了什么，`pair status` 显示当前代码是否仍与批准时一致（[§6.5](#65-两轮之间的改动)）。
 - **随时调整审查者**：`pair reviewer` 不用重启就能更换审查者的模型或 effort。
 - **Worktree**：每个 worktree 一个独立通道，多组 pair 可以并行。
 - **任务交接**：新对话可以通过交接说明或现有记录接手任务（[§3.5](#35-更换作者)）。
@@ -345,6 +346,39 @@ EOF
 
 文件一致的检查，审查者可以采信，除非它要检查的内容依赖指纹覆盖不到的东西：被忽略的文件（构建产物、依赖）、git 看不到的改动（它规范化掉的换行符、`core.fileMode` 关闭时的权限变化、经过过滤器的文件）、工具链和沙箱。审查者会说明哪些检查是采信的、哪些是自己跑的。pair 核对的是运行开始时的文件，不是运行结果：结果由作者那边的 pair 记在通道里，而作者可以写通道。所以证据只是在互相信任的伙伴之间省掉重跑：它能发现过期的证据或代码状态不一致，但判断不了报告的结果本身是错的还是伪造的；需要确证的审查者应该自己跑。只有 pair 的标题行标明附带的那一块才算数，其他看起来像证据的内容都是消息正文里的文字。改动之前的证据、运行中改动了文件的运行、以及 pair 无法再次核对的证据，都只算作者的说法；退出码由管道或 `||` 决定的命令也一样。仓库还没有提交、有子模块、或有 assume-unchanged 或 skip-worktree 的文件时，pair 照常运行命令，但不记录。附上的命令会复制进对话记录，不要在命令里放密钥。审查者那边如果是旧版 pair，收到的消息不带证据。Windows 应该可用，但尚未测试。
 
+### 6.5. 两轮之间的改动
+
+`pair send request` 和 `pair send response` 会保留一份受审文件的副本，所以每一轮都能和上一轮比较，中间提交、修改提交或变基都不影响。收到回复时，`pair wait` 的最后一行会说明改了多少，并给出查看命令：
+
+```
+== next: 2 files changed since round 1 (pair diff 2026-12-28T13-21-15-775Z-3269cc); review it, then: … ==
+```
+
+```sh
+pair diff                     # 正在进行的审查；没有则用最近一次批准
+pair diff --stat              # 只列出文件和行数
+pair diff 3269cc -- src test  # 指定线程，只看这些路径（相对于 worktree 根目录）
+```
+
+| 线程状态 | `pair diff` 比较的内容 |
+|---|---|
+| 请求等待第一次审查 | 最近一次提交 → 发送时的文件；已提交的改动不显示 |
+| 回复等待审查 | 上一轮发送的文件 → 这一轮发送的文件 |
+| 等待作者回复 | 最近一次发送的文件 → 当前代码 |
+| 已批准 | 最近一次发送的文件 → 当前代码，直到有更新的批准 |
+
+批准针对的是发送时的文件，不包括之后的修改。作者收到批准时会看到当前代码是否仍然一致，之后 `pair status` 也会一直和最近一次批准比较：
+
+```
+last approval: 2026-12-28T13-21-15-775Z-3269cc · claude-to-codex · 2026-12-28T13:21:17.096Z · the checkout matches the files sent in round 2
+```
+
+提交已批准的文件后仍显示一致。之后的任何改动都算不一致，包括新工作和合并。这只是提示，pair 不会因此阻止任何操作。
+
+副本等于最近一次提交，加上所有改动过的文件和未被忽略的新文件，内容与 Git 会提交的一致。pair 把改动文件的内容存在线程目录里，所以含有密钥的未跟踪文件应该让 Git 忽略。pair 保留未结束线程和最近一次批准的副本，其他的（包括升级的线程）在线程结束时清空；`pair reset` 会把线程的副本一起移入备份。设置 `PAIR_NO_SNAPSHOT` 可关闭此功能。
+
+pair 不会为此在 `.git` 里增加或修改内容（Git 可能会更新其中的文件时间），也不运行 Git 钩子、过滤器或外部 diff。遇到以下情况，消息照常发送，但不带副本，并说明原因：有子模块、有 assume-unchanged 或 skip-worktree 的文件、有嵌套仓库、改动的文件需要 LFS 之类的 Git 过滤器、Git 读不了工作区的某一部分、改动超过 64 MiB（压缩后 16 MiB）、副本无法保存，或 Git 运行超过 30 秒。仓库还没有提交时无从比较，pair 不作提示。
+
 ## 7. Worktree
 
 每个 worktree 有自己的通道，不同 worktree 里的 pair 互不干扰。作者和审查者必须在同一个 worktree 里运行。
@@ -380,6 +414,7 @@ pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evid
 pair test <command>
 pair wait --as NAME [--timeout seconds]
 pair status [--json]
+pair diff [thread-id] [--stat] [-- PATH...]
 pair history [thread-id]
 pair clean --keep N
 pair reset [--as NAME] [--dry-run]
@@ -469,6 +504,7 @@ npm uninstall -g claude-codex-pair
 | `PAIR_PARTNER` | 默认搭档 | 不带 `--to` 时新请求发给谁 |
 | `PAIR_MAX_ROUNDS` | `3` | 升级前的审查轮数；头脑风暴的轮数 |
 | `PAIR_KEEP` | `100` | 保留多少个已结束的线程；`all` 全部保留 |
+| `PAIR_NO_SNAPSHOT` | 未设置 | 任意值：发送时不保留受审文件的副本（[§6.5](#65-两轮之间的改动)） |
 | `PAIR_NO_UPDATE_CHECK` | 未设置 | 任意值关闭 npm 自动更新检查 |
 | `PAIR_AUTO_UPGRADE` | 未设置 | 任意值：`pair start` 先安装新版本（需要 npm 版本检查） |
 | `PAIR_BELL` | 未设置 | 任意值：每轮审查结束时终端响铃 |
@@ -481,7 +517,8 @@ Codex 需要通过 `-c 'shell_environment_policy.set.NAME="value"'` 设置这些
 - **审查者受限**：Codex 审查者在 `workspace-write` 沙箱中运行，按说明不得修改源码；Claude 审查者以 `dontAsk` 模式运行，除用户已配置的权限外，只能读取、搜索和运行几个 pair 命令。两者都不会加载仓库自带的 agent 配置（如 `.claude/settings.json`、`.codex/config.toml`），以免某个分支借此运行钩子或 MCP 服务。
 - **不放宽权限**：自动模式不会给审查者传权限绕过类选项，`--reviewer-args` 也不能改变它们的工具、权限或沙箱。
 - **通道授权**：自动模式默认给每个 agent 授予所在 worktree 的通道写权限。使用 `--serve-worktrees` 时，作者获得整个通道根目录（`$PAIR_HOME`，通常是 `~/.pair`）的写权限。Codex 0.178.0 起，续接时即使去掉这个选项，也会保留原来的授权。用户设置中的全局授权同样覆盖所有仓库的通道。
-- **终端输出转义**：`pair wait`、`history`、`status` 输出到终端时，会转义 agent 写入的控制字符。
+- **受审文件的副本**：线程未结束时，以及对最近一次批准，通道里会保存改动文件和未跟踪文件的内容，仅当前用户可读。pair 把副本当作限制大小的普通文件读取，由 Git 在私有临时目录中校验后导入，不会把通道当作 Git 仓库使用（[§6.5](#65-两轮之间的改动)）。
+- **终端输出转义**：`pair wait`、`history`、`diff`、`status` 输出到终端时，会转义 agent 写入的控制字符。
 - **文件安全**：pair 只读取通道和 worktree 里的普通文件，限制大小，不跟随末端符号链接；说明文件只在 worktree 内、`.git` 之外读写。
 - **进程**：pair 从不按保存的 PID 或按程序名发信号。
 

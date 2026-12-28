@@ -31,6 +31,7 @@ auto mode, `pair start` runs the author interactively and starts the reviewer fo
   claude-to-codex/                    # lane <author>-to-<reviewer>: here claude authors, codex reviews
     <iso-ts>-<rand>/                  # one directory per thread; a path is never reused
       001-request.md
+      001.pack                        # the files it was sent with, against its base tree (see Snapshots)
       002-review.md                   # round 1, verdict changes
       003-response.md                 # round 2
       004-review.md                   # round 2, verdict approve, status approved
@@ -50,7 +51,7 @@ ${XDG_STATE_HOME:-~/.local/state}/pair/<repo>-<hash>/   # written by pair mcp an
   auto-<run>/bin/pair                 # the run's CLI wrapper ($PAIR_BIN); removed when it ends
 ```
 
-Each message has this frontmatter, written by the CLI: `from`, `type`, `round`, `verdict` (reviews only), and `status` (`open`/`approved`/`escalated`, or `brainstorming`/`completed` in a brainstorm). A brainstorm request also has `budget`.
+Each message has this frontmatter, written by the CLI: `from`, `type`, `round`, `verdict` (reviews only), and `status` (`open`/`approved`/`escalated`, or `brainstorming`/`completed` in a brainstorm). A brainstorm request also has `budget`, and a review's request or response `snapshot` when pair could take one.
 The CLI writes to a dotfile first and then renames it, so readers never see a partial message.
 When the CLI reads a message, it checks every field and fails with `corrupt message <path>: …` if anything is invalid. It doesn't guess.
 
@@ -294,6 +295,49 @@ limits Unix socket path length. The path is canonicalized, and a Claude author r
 per-session `sandbox.network.allowUnixSockets` entry through `--settings`; no settings file is
 edited. A Codex author always gets `--cd <worktree>`, because a resumed Codex session otherwise uses,
 or offers, the directory it was recorded in. If the author can't be spawned at all, pair says why.
+
+### Snapshots
+
+A review's request and response record the files they were sent with, so rounds can be compared and
+an approval checked against the checkout. Designed in brainstorm thread
+2026-12-28T13-11-16-712Z-88dad2.
+
+- **Content.** A Git tree: HEAD plus the paths Git shows as changed or untracked (the listing the
+  `pair test` fingerprint uses, so both cover and refuse the same worktrees), stored as `git add`
+  would. Committing those files gives the same tree, which a digest with HEAD in it, or one of raw
+  bytes under a clean filter, wouldn't. It's built from `read-tree HEAD` in a scratch index, not
+  from the user's index, which can hold staged edits the worktree no longer has. A path Git counts
+  as deleted is removed without looking at the worktree, where something may still be: a file taken
+  out of the index and ignored, or one behind a link that replaced its directory.
+- **Listing.** `git diff` saves refreshed file times, whatever `GIT_OPTIONAL_LOCKS` says, and its lock
+  could fail a Git command the user runs meanwhile. So it gets a copy of the index, dated just before
+  the original: with a newer copy, Git misses a same-size edit made in the tick the original was
+  written.
+  Git exits with 0 after skipping a directory it can't open, so a warning fails the listing.
+- **Storage.** `snapshot: {"tree","base"}` in the message and `NNN.pack` beside it, written first.
+  The pack holds what the tree adds to `base`, HEAD's tree. Excluding HEAD's commit instead would
+  pack every unchanged file. Nothing is added to `.git` (a Codex author can't write it), so the
+  base's objects can be garbage collected after a rebase; the comparison is then unavailable.
+- **Reading.** The channel is agent-writable, so a pack is read as a bounded regular file and
+  imported by `git index-pack` into a scratch object directory. The tree ID in the message is
+  the check that it's the right one. A missing or wrong pack is an error, never "no changes".
+- **Git runs nothing of the user's.** Hooks, fsmonitor, external diffs, textconv and lazy fetches are
+  off, and filter drivers are blanked. A changed path that needs a driver makes the snapshot
+  unavailable, since `git add` would run a command on files that no `git status` had passed to it.
+- **Endpoints** follow the thread's state, not who asks, and `pair diff` prints both. An approval is
+  of the submission. A checkout that changed during the review is reported beside it, without a
+  lasting mark: the statement is about content, and comparing endpoints can't see an undone edit.
+- **Reporting.** `pair wait` puts counts on the `== next:` line, the only one after the message that a
+  message can't imitate, and leaves the diff to a command. That's one tool call for the reviewer
+  instead of a diff of unknown size in every delivery.
+- **Retention.** Archiving a thread empties every archived pack but the last submission's of the latest
+  approval. Deleting one would change its directory's modification time, by which history and cleanup
+  order threads, and a concurrent cleanup could take an old thread for the latest approval.
+- **Best effort.** Any failure to take or store a snapshot sends the message without one. Each capture or
+  comparison has 30 seconds.
+
+Not covered: work committed before the first request (round 1 compares with HEAD, and pair doesn't
+guess a base branch), submodules and Git filters.
 
 ### Review rounds
 
