@@ -2991,7 +2991,7 @@ test("a snapshot is what git add -A would commit: an ignored or linked-to file i
   write("both.txt", "main\n");
   write("gone.txt", "main\n");
   git("commit", "-q", "-a", "-m", "main");
-  spawnSync("git", ["merge", "side"], { cwd: root });
+  spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "merge", "side"], { cwd: root });
   assert.match(git("status", "--short"), /UU both\.txt\nUD gone\.txt/);
   assert.match(check("a merge with conflicts"), /\+<<<<<<< /);
 
