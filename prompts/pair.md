@@ -188,6 +188,9 @@ request can cite the thread ID.
 
 Loop: wait for a message (see How to wait), review, send your review, then wait again.
 
+Run each `pair` command as its own command, with the program name written out: a permission rule can
+refuse one that is chained with other commands or run through a shell variable.
+
 - On a request, read the listed files in the repo and review the change. In your review, say which
   checks you ran yourself, and treat the request's Validation as the author's claim, not yours.
 - On a request or response whose `== pair:` header ends with `· with evidence`, pair shows the
