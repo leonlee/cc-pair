@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, type Dirent, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, type Dirent, existsSync, fstatSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { constants as osConstants, homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
@@ -11,6 +11,7 @@ import { parseArgs } from "node:util";
 import { authorSession, withRecordedSession, autoCall, autoSocketPath, autoState, checkOwnTerminal, checkoutSince, checkSettings, checkStart, DEFAULT_REVIEW_SECONDS, describeOpenThread, describeSession, duration, MAX_REVIEW_LAUNCHES, EFFORTS, errorMessage, executable, autoStatus, handoffSource, hasCode, knownModels, MAX_REVIEW_SECONDS, runGuardian, savedHandoff, setReviewer, shellWord, startAuto, stopAuto, withAutoStopped, type OpenThread } from "./auto.js";
 import { codexControlSocket, loadedThreads } from "./daemon.js";
 import { guideStart, guidedArgv, linePrompter, type StartFacts } from "./guide.js";
+import { gitVisible, inRoot, isUncovered, NO_COMMIT, NotCovered, PACK_BYTES, parseSnapshot, type Snapshot, type Snapshots, statInRoot, TooLong, withSnapshots } from "./snapshot.js";
 
 // The two CLIs pair runs, and the two default participants, named after them.
 const BACKENDS = ["claude", "codex"] as const;
@@ -45,6 +46,7 @@ const DEFAULT_KEEP = 100; // finished threads kept by auto-pruning
 const DEFAULT_WAIT_SECONDS = 540; // stays under Claude Code's 10-minute Bash cap
 const POLL_MS = 1000;
 const MESSAGE_FILE = /^(\d{3})-(request|review|response)\.md$/;
+const PACK_FILE = /^(?:\d{3}\.pack|\.\d{3}\.pack\.[0-9a-f]{12}\.tmp)$/; // the files message NNN was sent with, or what a killed send wrote of them
 // archive/<thread id>-<author>-to-<reviewer>-<outcome>; the id starts with a timestamp
 const ARCHIVED_THREAD = /^(.+)-([a-z][a-z0-9_]{0,31})-to-([a-z][a-z0-9_]{0,31})-(approved|escalated|completed)$/;
 const PAIR_SECTION = /<!-- pair:start -->[\s\S]*?<!-- pair:end -->\n?/;
@@ -59,7 +61,7 @@ const STAMP = /<!-- pair (\S+) -->\n/;
 // Commands that refresh stale instructions. Not status (a read-only diagnosis) or mcp (unsandboxed, so it only reads).
 const REFRESHING_COMMANDS = ["send", "wait", "history", "clean", "register", "unregister", "test"];
 // A managed reviewer handles one round. Cleanup, setup and lifecycle commands stay the user's.
-const REVIEWER_COMMANDS = ["wait", "send", "status", "history"];
+const REVIEWER_COMMANDS = ["wait", "send", "status", "history", "diff"];
 const UPDATE_CHECK_MS = 24 * 60 * 60 * 1000;
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i; // any UUID version; Codex uses v7
 const SESSION_FILE = "codex.session"; // the Codex session that pair_listen may notify, per channel
@@ -95,6 +97,7 @@ interface Message {
   status: ThreadStatus;
   budget?: number; // a brainstorm request only: the partner's turns, fixed when it opens
   evidence?: AttachedEvidence; // a request or response sent with --evidence
+  snapshot?: Snapshot; // the files a review's request or response was sent with; their pack is beside the message
   body: string;
 }
 
@@ -475,7 +478,8 @@ function readMessage(path: string, thread: Thread): Message {
   }
   // Never fatal: a message with evidence pair can't read is still delivered, its evidence shown as unavailable.
   const evidence = fields.evidence === undefined || type === "review" ? undefined : parseEvidence(fields.evidence);
-  return { file: path, from, type, round, verdict, status, budget, evidence, body };
+  const snapshot = type === "review" ? undefined : parseSnapshot(fields.snapshot);
+  return { file: path, from, type, round, verdict, status, budget, evidence, snapshot, body };
 }
 
 function readThread(dir: string, thread: Thread): Message[] {
@@ -543,6 +547,71 @@ function prune(channel: string, keep: number): number {
   return doomed.length;
 }
 
+/** Empties a file pair wrote; a link, or another kind of file planted under its name, is left alone. */
+function emptyFile(path: string): void {
+  const stats = lstatSync(path);
+  if (!stats.isFile() || stats.size === 0) {
+    return;
+  }
+  const fd = openChannelFile(path, constants.O_WRONLY | constants.O_NONBLOCK);
+  try {
+    const opened = fstatSync(fd); // may not be what was there a moment ago
+    if (opened.isFile() && opened.nlink === 1) {
+      ftruncateSync(fd);
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Whether a file name is a request's or a response's, the messages sent with files. */
+function isSubmission(name: string): boolean {
+  return MESSAGE_FILE.test(name) && !name.endsWith("-review.md");
+}
+
+/**
+ * Empties the stored files of every archived thread except the latest approval's last submission, which pair status
+ * and pair diff compare the checkout with. Open threads keep theirs. Emptied, not deleted: a directory's time
+ * changes with its entries, and says when its thread finished, so a concurrent cleanup would take an old thread for
+ * the latest approval.
+ */
+function dropSnapshots(channel: string): void {
+  let kept = false;
+  for (const entry of listArchived(channel)) {
+    try {
+      const names = readdirSync(entry.dir);
+      let keep: string | undefined;
+      if (!kept && entry.outcome === "approved") {
+        const last = names.filter(isSubmission).sort().at(-1); // none in what a killed cleanup left of a thread
+        kept = last !== undefined;
+        keep = last && `${last.slice(0, 3)}.pack`;
+      }
+      for (const name of names.filter((each) => PACK_FILE.test(each) && each !== keep)) {
+        emptyFile(join(entry.dir, name));
+      }
+    } catch (error) {
+      if (!isMissing(error)) { // removed by a concurrent clean
+        throw error;
+      }
+    }
+  }
+}
+
+/** Empties the files a killed send stored for a request it never wrote. The caller holds the lane, so no send is storing any now. */
+function dropUnsent(lane: string): void {
+  try {
+    for (const entry of readdirSync(lane, { withFileTypes: true }).filter((each) => each.isDirectory())) {
+      const dir = join(lane, entry.name);
+      const names = readdirSync(dir);
+      if (!names.some((name) => MESSAGE_FILE.test(name))) {
+        names.filter((name) => PACK_FILE.test(name)).forEach((name) => emptyFile(join(dir, name)));
+      }
+    }
+  } catch {
+    // Housekeeping: it never blocks a request, and the next one tries again.
+  }
+}
+
 function archive(channel: string, last: Message): void {
   const dir = dirname(last.file);
   // Never through a symlink: renaming a thread through one would carry its files out of the channel.
@@ -559,24 +628,27 @@ function archive(channel: string, last: Message): void {
     }
   }
   const keep = autoKeep();
-  if (keep === undefined) {
-    return;
-  }
   try {
-    prune(channel, keep);
+    try {
+      if (keep !== undefined) {
+        prune(channel, keep);
+      }
+    } finally {
+      dropSnapshots(channel); // even if a thread couldn't be deleted
+    }
   } catch (error) {
     // Cleanup is housekeeping. It must never block delivering a result or starting a thread.
     const failure = channelError(channel, error);
     const reason = errorMessage(failure);
-    console.error(forTerminal(`pair: warning: automatic cleanup failed: ${reason}\nFix it, then run \`pair clean --keep ${keep}\`.`, process.stderr));
+    console.error(forTerminal(`pair: warning: automatic cleanup failed: ${reason}${keep === undefined ? "" : `\nFix it, then run \`pair clean --keep ${keep}\`.`}`, process.stderr));
   }
 }
 
-function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | "body">, body: string): string {
+function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | "body" | "snapshot">, body: string, captured?: Captured, note: (reason: string) => void = () => {}): string {
   realDirectory(dirname(dirname(dir))); // the channel
   realDirectory(dirname(dir)); // the lane
   const name = `${String(seq).padStart(3, "0")}-${message.type}.md`;
-  const lines = [
+  const compose = (snapshot?: Snapshot): string => [
     "---",
     `from: ${message.from}`,
     `type: ${message.type}`,
@@ -585,46 +657,126 @@ function writeMessage(dir: string, seq: number, message: Omit<Message, "file" | 
     `status: ${message.status}`,
     ...(message.budget ? [`budget: ${message.budget}`] : []),
     ...(message.evidence?.kind === "records" ? [`evidence: ${JSON.stringify({ fingerprint: message.evidence.fingerprint, records: message.evidence.records })}`] : []),
+    ...(snapshot ? [`snapshot: ${JSON.stringify(snapshot)}`] : []),
     "---",
     body.trimEnd(),
     "",
-  ];
+  ].join("\n");
   // Every reader refuses a larger file, so it is never written: the lane would be stuck on it.
-  const text = lines.join("\n");
+  let text = compose();
   if (Buffer.byteLength(text) > MAX_CHANNEL_FILE_BYTES) throw new PairError(`message too large: at most ${MAX_CHANNEL_FILE_BYTES} bytes with its header`);
   mkdirSync(dir, { recursive: true });
-  const finalPath = join(dir, name);
-  // A new, unguessable name: one planted in the channel can't redirect the write.
-  const tmpPath = join(dir, `.${name}.${randomBytes(6).toString("hex")}.tmp`);
-  writeChannelFile(tmpPath, text, constants.O_EXCL);
-  renameSync(tmpPath, finalPath); // atomic: readers never see a half-written message
-  return finalPath;
+  const place = (as: string, content: string | Buffer): string => {
+    const finalPath = join(dir, as);
+    // A new, unguessable name: one planted in the channel can't redirect the write.
+    const tmpPath = join(dir, `.${as}.${randomBytes(6).toString("hex")}.tmp`);
+    try {
+      writeChannelFile(tmpPath, content, constants.O_EXCL);
+      renameSync(tmpPath, finalPath); // atomic: readers never see a half-written message
+    } catch (error) {
+      try { rmSync(tmpPath, { force: true }); } catch { /* the first error says more */ }
+      throw error;
+    }
+    return finalPath;
+  };
+  if (captured) {
+    // A copy is optional: whatever keeps it from being stored, the message goes out without it.
+    try {
+      const withSnapshot = compose(captured.snapshot);
+      if (Buffer.byteLength(withSnapshot) > MAX_CHANNEL_FILE_BYTES) {
+        throw new PairError("the message is too large to name one in its header");
+      }
+      place(packName(seq), captured.pack); // first, so a message that names a snapshot has it
+      text = withSnapshot;
+    } catch (error) {
+      note(errorMessage(error));
+    }
+  }
+  return place(name, text);
 }
 
-function send(channel: string, me: Agent, partner: Agent, type: MessageType, body: string, verdict?: Verdict, brainstorm = false, evidence?: AttachedEvidence): string {
+function packName(seq: number): string {
+  return `${String(seq).padStart(3, "0")}.pack`;
+}
+
+function send(channel: string, me: Agent, partner: Agent, type: MessageType, body: string, verdict?: Verdict, brainstorm = false, evidence?: AttachedEvidence, capture?: Capture): string {
   if (type === "review") {
-    return sendReview(channel, me, partner, body, verdict);
+    const answered = threadFor(channel, partner, me);
+    const publish = (): string => sendReview(channel, me, partner, body, verdict);
+    return existsSync(answered.lane) ? holdingLane(answered, publish) : publish(); // no lane: it says nothing waits
   }
   const thread = threadFor(channel, me, partner);
+  // Taking a snapshot can last seconds, and another send may get in meanwhile: the thread is read again after it.
+  const before = readyToSend(thread, me, type);
+  const reviewed = type === "request" ? !brainstorm : before[0] !== undefined && kindOf(before[0].status) === "review";
+  const captured = reviewed ? capture?.take() : undefined;
+  mkdirSync(realDirectory(thread.lane), { recursive: true });
+  return holdingLane(thread, () => {
+    const messages = readyToSend(thread, me, type);
+    const state = stateOf(messages);
+    if (type === "request") {
+      if (state.kind === "closed") {
+        archive(channel, state.last);
+      }
+      dropUnsent(thread.lane);
+      // Fixed now, so the budget can't differ between the agents' shells or change after a restart. Rounds are whole.
+      const opening = brainstorm ? { status: "brainstorming" as const, budget: Math.ceil(maxRounds()) } : { status: "open" as const };
+      return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening, evidence }, body, captured, capture?.note);
+    }
+    const last = messages[messages.length - 1]; // the review to answer
+    if (last.file !== before[before.length - 1].file) {
+      throw new PairError(`another response was sent and reviewed while this one was prepared; read that review first: pair history ${basename(dirname(last.file))}`);
+    }
+    const status = KINDS[kindOf(last.status)].active;
+    return writeMessage(dirname(last.file), messages.length + 1, { from: me, type, round: last.round + 1, status, evidence }, body, captured, capture?.note);
+  });
+}
+
+const LANE_WAIT_MS = 5000; // a send holds its lane for milliseconds
+
+function lockOf(thread: Thread): string {
+  return join(realDirectory(thread.lane), ".sending");
+}
+
+/**
+ * Runs `publish`, from its look at whose turn it is to the message in place, while no other send writes to the lane.
+ * A lock is never taken over: a stopped or slow send looks like a killed one, and would go on to overwrite a message.
+ */
+function holdingLane<T>(thread: Thread, publish: () => T): T {
+  const lock = lockOf(thread);
+  for (const deadline = Date.now() + LANE_WAIT_MS; ;) {
+    try {
+      writeChannelFile(lock, "", constants.O_EXCL);
+      break;
+    } catch (error) {
+      if (!hasCode(error, "EEXIST")) {
+        throw error;
+      }
+    }
+    if (Date.now() > deadline) {
+      const since = lstatSync(lock, { throwIfNoEntry: false })?.mtime.toISOString() ?? "just now";
+      throw new PairError(`nothing was sent: another pair send has held this lane since ${since}. Try again. If no pair send is running here, a killed one left ${lock}: delete it first`);
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); // send is synchronous
+  }
+  try {
+    return publish();
+  } finally {
+    rmSync(lock, { force: true });
+  }
+}
+
+/** The thread's messages, if a request or response can be sent there now. */
+function readyToSend(thread: Thread, me: Agent, type: "request" | "response"): Message[] {
   const messages = listMessages(thread);
   const state = stateOf(messages);
-  if (type === "request") {
-    if (state.kind === "awaiting-review" || state.kind === "awaiting-response") {
-      throw new PairError(`a review thread to ${thread.reviewer} is already open (${state.kind}); finish it first, or stop the agents and manually run pair reset --as ${me} to back up and clear this lane`);
-    }
-    if (state.kind === "closed") {
-      archive(channel, state.last);
-    }
-    // Fixed now, so the budget can't differ between the agents' shells or change after a restart. Rounds are whole.
-    const opening = brainstorm ? { status: "brainstorming" as const, budget: Math.ceil(maxRounds()) } : { status: "open" as const };
-    return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening, evidence }, body);
-  }
-  if (state.kind !== "awaiting-response") {
+  if (type === "response" && state.kind !== "awaiting-response") {
     throw new PairError(`cannot send response: no open review from ${thread.reviewer} (thread is ${state.kind})`);
   }
-  const round = state.last.round + 1;
-  const status = KINDS[kindOf(state.last.status)].active;
-  return writeMessage(dirname(state.last.file), messages.length + 1, { from: me, type, round, status, evidence }, body);
+  if (type === "request" && (state.kind === "awaiting-review" || state.kind === "awaiting-response")) {
+    throw new PairError(`a review thread to ${thread.reviewer} is already open (${state.kind}); finish it first, or stop the agents and manually run pair reset --as ${me} to back up and clear this lane`);
+  }
+  return messages;
 }
 
 function sendReview(channel: string, me: Agent, partner: Agent, body: string, verdict?: Verdict): string {
@@ -766,7 +918,260 @@ function formatMessage(me: Agent, pending: Pending, root: string): string {
   const to = state.kind === "awaiting-review" ? thread.author : thread.reviewer;
   // Evidence goes above the body, announced by the header and closed by pair: the body is the sender's text, and
   // could imitate a block, or rows of one, anywhere else.
-  return [header, ...(history ? [history] : []), ...evidenceLines(last.evidence, root), last.body.trimEnd(), `== next: ${nextStep(me, to, state, budget)} ==`].join("\n");
+  // What pair compared goes on the last line, which only pair writes, for the same reason.
+  return [header, ...(history ? [history] : []), ...evidenceLines(last.evidence, root), last.body.trimEnd(), `== next: ${changesNote(pending, root)}${nextStep(me, to, state, budget)} ==`].join("\n");
+}
+
+/** A snapshot with the pack that holds its files, as a send stores them. */
+interface Captured {
+  snapshot: Snapshot;
+  pack: Buffer;
+}
+
+/** How a send takes its snapshot, best effort: `note` gets the reason when the message goes out without one. */
+interface Capture {
+  take(): Captured | undefined;
+  note(reason: string): void;
+}
+
+function captureForSend(root: string, note: (reason: string) => void): Capture {
+  return {
+    note,
+    take: () => {
+      if (process.env.PAIR_NO_SNAPSHOT) {
+        return undefined;
+      }
+      try {
+        return withSnapshots(root, ownDirs(root), (snapshots) => {
+          const snapshot = snapshots.live();
+          return { snapshot, pack: snapshots.pack(snapshot) };
+        });
+      } catch (error) {
+        if (!(error instanceof NotCovered && error.message === NO_COMMIT)) { // without a commit there's nothing to compare
+          note(errorMessage(error));
+        }
+        return undefined;
+      }
+    },
+  };
+}
+
+/** Makes the files a message was sent with readable, and returns their tree. */
+function storedTree(message: Message, snapshots: Snapshots): Snapshot {
+  if (!message.snapshot) {
+    throw new NotCovered(`no files were recorded with round ${message.round}`);
+  }
+  const noLongerKept = new NotCovered(`the files round ${message.round} was sent with are no longer kept: pair keeps them for open threads and the latest approval`);
+  let pack: Buffer;
+  try {
+    pack = readRegularBytes(join(dirname(message.file), packName(Number(basename(message.file).slice(0, 3)))), { max: PACK_BYTES });
+  } catch (error) {
+    throw isMissing(error) ? noLongerKept : error;
+  }
+  if (pack.length === 0) {
+    throw noLongerKept;
+  }
+  snapshots.load(pack);
+  return message.snapshot;
+}
+
+function countFiles(count: number): string {
+  return `${count} ${count === 1 ? "file" : "files"}`;
+}
+
+/**
+ * What changed, for the == next: line: since the last review, for a reviewer; since the approved files were sent, for
+ * the author. Only pair writes that line, so no error's text goes there: it may name a file, and a name can say anything.
+ */
+function changesNote({ state, earlier }: Pending, root: string): string {
+  const { last } = state;
+  const submissions = [...earlier, last].filter((message) => message.type !== "review");
+  const current = submissions.at(-1);
+  if (kindOf(last.status) !== "review" || !current || state.kind === "awaiting-response" || last.status === "escalated") {
+    return "";
+  }
+  if (!current.snapshot) {
+    // Nothing was ever recorded, as without Git or from an older pair: say nothing rather than guess.
+    return !submissions.some((message) => message.snapshot) ? ""
+      : state.kind === "closed" ? `pair has no copy of the files sent in round ${current.round} to compare the checkout with; `
+      : "pair has no copy of the files sent in this round, so it can't show what changed; ";
+  }
+  const id = basename(dirname(last.file));
+  try {
+    return withSnapshots(root, ownDirs(root), (snapshots) => {
+      const { tree, base } = storedTree(current, snapshots);
+      if (state.kind === "closed") {
+        const differ = snapshots.changed(tree, snapshots.live().tree);
+        return differ === 0
+          ? `the checkout matches the files sent in round ${current.round}; `
+          : `the checkout differs from the files sent in round ${current.round} in ${countFiles(differ)} (pair diff ${id}); `;
+      }
+      const previous = submissions.at(-2);
+      const count = snapshots.changed(previous ? storedTree(previous, snapshots).tree : base, tree);
+      const seen = count > 0 ? ` (pair diff ${id})` : "";
+      const changed = previous ? `${count === 0 ? "no files" : countFiles(count)} changed since round ${previous.round}${seen}; `
+        : count > 0 ? `${countFiles(count)} not committed when this was sent${seen}; ` : "";
+      let drift: string;
+      try {
+        const since = snapshots.changed(tree, snapshots.live().tree);
+        drift = since === 0 ? "" : `the checkout has changed since this was sent, in ${countFiles(since)}; `;
+      } catch {
+        drift = "pair can't check whether the checkout changed since this was sent; ";
+      }
+      return `${changed}${drift}`;
+    });
+  } catch {
+    return `pair can't show what changed (pair diff ${id} says why); `;
+  }
+}
+
+/** The latest approval in this channel, and whether the checkout still has the files it was given for. */
+interface LastApproval {
+  thread: string;
+  lane: string;
+  finishedAt: string;
+  round?: number; // the approved one; missing if pair can't read the thread
+  checkout: "matches" | "differs" | "unknown";
+  files?: number; // how many differ
+  reason?: string; // why it's unknown
+}
+
+/** Passes over what a killed cleanup left of a thread, with nothing in it to compare. */
+function latestApproval(finished: ArchivedThread[]): ArchivedThread | undefined {
+  return finished.find((each) => each.outcome === "approved" && readdirOrEmpty(each.dir).some(({ name }) => isSubmission(name)));
+}
+
+/** For pair status, so nothing wrong with the archive or the thread stops it: pair history reports that. */
+function lastApproval(channel: string, root: string): LastApproval | undefined {
+  let entry: ArchivedThread | undefined;
+  try {
+    entry = latestApproval(finishedThreads(channel));
+  } catch {
+    return undefined;
+  }
+  if (!entry) {
+    return undefined;
+  }
+  const found: Pick<LastApproval, "thread" | "lane" | "finishedAt" | "round"> = { thread: entry.id, lane: entry.laneName, finishedAt: new Date(entry.finishedAt).toISOString() };
+  try {
+    const sent = readArchived(entry)?.filter((message) => message.type !== "review").at(-1);
+    if (!sent) {
+      return undefined; // removed by a concurrent clean
+    }
+    found.round = sent.round;
+    const files = withSnapshots(root, ownDirs(root), (snapshots) => snapshots.changed(storedTree(sent, snapshots).tree, snapshots.live().tree));
+    return { ...found, checkout: files === 0 ? "matches" : "differs", files };
+  } catch (error) {
+    return { ...found, checkout: "unknown", reason: oneLine(errorMessage(error)) };
+  }
+}
+
+function approvalStatus(approval: LastApproval | undefined): string[] {
+  if (!approval) {
+    return [];
+  }
+  const { thread, lane, round, finishedAt, checkout, files = 0, reason } = approval;
+  const state = checkout === "matches" ? `the checkout matches the files sent in round ${round}`
+    : checkout === "differs" ? `the checkout differs from the files sent in round ${round} in ${countFiles(files)} (pair diff ${thread})`
+    : `can't compare the checkout with it: ${reason}`;
+  return [`last approval: ${thread} · ${lane} · ${finishedAt} · ${state}`];
+}
+
+/** The ID of a lane's current thread, if the lane can be listed. */
+function currentThreadId(thread: Thread): string | undefined {
+  try {
+    return basename(currentThreadDir(thread) ?? "");
+  } catch {
+    return undefined;
+  }
+}
+
+/** The thread pair diff compares: the one named, else this session's or the only open review, else the latest approval. */
+function threadToDiff(channel: string, query: string | undefined, scope: Thread | undefined): { id: string; messages: Message[] } {
+  let unreadable: unknown;
+  const open = lanesOf(channel).flatMap((thread) => {
+    if (query === undefined && scope && scope.lane !== thread.lane) {
+      return [];
+    }
+    let messages: Message[];
+    try {
+      messages = listMessages(thread);
+    } catch (error) {
+      const id = currentThreadId(thread);
+      if (query === undefined || id?.includes(query)) {
+        throw error; // it is, or may be, the thread asked for
+      }
+      if (id === undefined) {
+        unreadable ??= error;
+      }
+      return [];
+    }
+    const state = stateOf(messages);
+    return state.kind === "idle" || state.kind === "closed" ? [] : [{ id: basename(dirname(state.last.file)), messages }];
+  });
+  const finished = finishedThreads(channel);
+  const named = query === undefined ? [] : finished.filter((entry) => entry.id.includes(query));
+  const found = query === undefined
+    ? open.filter(({ messages }) => kindOf(messages[0].status) === "review")
+    : open.filter(({ id }) => id.includes(query));
+  if (unreadable !== undefined && found.length + named.length === 0) {
+    throw unreadable;
+  }
+  if (found.length + named.length > 1) {
+    const ids = [...found, ...named].map(({ id }) => `\n  ${id}`).join("");
+    throw new PairError(query === undefined ? `more than one review is open; name one, as in pair diff ID:${ids}` : `${found.length + named.length} threads match "${query}"${ids}`);
+  }
+  if (found[0]) {
+    return found[0];
+  }
+  const entry = query === undefined ? latestApproval(finished) : named[0];
+  const messages = entry && readArchived(entry);
+  if (!entry || !messages) {
+    throw new PairError(query === undefined ? "nothing to compare: no review is open here, and none was approved" : `no thread here matches "${query}"`);
+  }
+  return { id: entry.id, messages };
+}
+
+/** pair diff: between the last two submissions while the reviewer has the turn, else from the last one to the checkout. */
+function diffThread(channel: string, root: string, options: { query?: string; scope?: Thread; stat: boolean; full: boolean; paths: string[] }): string {
+  const { id, messages } = channelAccess(channel, () => threadToDiff(channel, options.query, options.scope));
+  const submissions = messages.filter((message) => message.type !== "review");
+  const current = submissions.at(-1);
+  if (!current) {
+    throw new PairError(`thread ${id} has no request or response left to compare`);
+  }
+  if (kindOf(current.status) !== "review") {
+    throw new PairError(`thread ${id} is a brainstorm: it has no files to compare`);
+  }
+  const previous = submissions.at(-2);
+  const sent = (message: Message): string => `files sent in round ${message.round}`;
+  try {
+    return withSnapshots(root, ownDirs(root), (snapshots) => {
+      const { tree, base } = storedTree(current, snapshots);
+      const [from, to, title] = stateOf(messages).kind !== "awaiting-review" ? [tree, snapshots.live().tree, `${sent(current)} → the checkout now`]
+        : previous ? [storedTree(previous, snapshots).tree, tree, `${sent(previous)} → ${sent(current)}`]
+        : [base, tree, `the last commit when round ${current.round} was sent → ${sent(current)} (not in it: changes already committed)`];
+      const count = snapshots.changed(from, to);
+      const header = `== pair diff ${id} · ${title} · ${count === 0 ? "no files differ" : `${countFiles(count)} ${count === 1 ? "differs" : "differ"}`} ==`;
+      if (count === 0) {
+        return header;
+      }
+      const read = (stat: boolean): string => snapshots.diff(from, to, { ...options, stat }).toString("utf8").replace(/\n$/, "");
+      try {
+        return `${header}\n${read(options.stat) || "(none of them under the given paths)"}`;
+      } catch (error) {
+        if (!(error instanceof TooLong)) {
+          throw error;
+        }
+        if (options.stat || options.full) {
+          throw new TooLong(`${error.message}; name paths after -- to see some of it`);
+        }
+        return `${header}\n(over 32 KiB, so this only lists the files: pair diff ${id} -- PATH shows some of them, and --full everything)\n${read(true)}`;
+      }
+    });
+  } catch (error) {
+    throw new PairError(`can't show the diff of thread ${id}: ${oneLine(errorMessage(error))}`);
+  }
 }
 
 /**
@@ -822,22 +1227,6 @@ interface RunRecord {
 /** What a request or response sent with --evidence carries: the fingerprint at send time and the runs that started from it. */
 type AttachedEvidence = { kind: "records"; fingerprint: string; records: RunRecord[] } | { kind: "unreadable" };
 
-/** NUL-separated output, such as git's -z, as raw byte strings: a path needn't be valid UTF-8. */
-function splitNul(bytes: Buffer): Buffer[] {
-  const parts: Buffer[] = [];
-  let start = 0;
-  for (let end = bytes.indexOf(0); end !== -1; end = bytes.indexOf(0, start)) {
-    if (end > start) {
-      parts.push(bytes.subarray(start, end));
-    }
-    start = end + 1;
-  }
-  if (start < bytes.length) {
-    parts.push(bytes.subarray(start));
-  }
-  return parts;
-}
-
 /**
  * A digest of what Git shows of a worktree: HEAD, and the kind, exec bit and bytes of every path that differs from
  * HEAD or is untracked and not ignored, paths and link targets as raw bytes. Not covered: ignored files, changes Git
@@ -847,75 +1236,25 @@ function splitNul(bytes: Buffer): Buffer[] {
  * nested repository, or past FINGERPRINT_BYTES.
  */
 function fingerprint(root: string): Fingerprint {
-  const options = { cwd: root, stdio: ["ignore", "pipe", "ignore"] as ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024 * 1024 };
-  const git = (args: string[]): Buffer[] => splitNul(execFileSync("git", ["--literal-pathspecs", ...args], options));
   const unavailable = (reason: string): Fingerprint => ({ kind: "unavailable", reason });
   let head: string;
+  let paths: Buffer[];
   try {
-    head = execFileSync("git", ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], { ...options, encoding: "utf8" }).trim();
-  } catch {
-    return unavailable("this worktree has no commit yet, or isn't a git repository");
-  }
-  const listed = new Map<string, Buffer>(); // by the path's bytes
-  // pair writes this worktree's channel and its state directory (the auto session's too) as it runs, so their
-  // untracked files are left out. Matched by file identity: Git may spell a directory differently (case, Unicode
-  // normalization) from the configured path. Tracked changes always count.
-  // ponytail: this worktree's directories only; another worktree's in a shared PAIR_HOME or XDG_STATE_HOME here, and
-  // the state home's latest.json and .pruning, still count. Add them if anyone keeps those homes in a checkout.
-  const identity = (dir: string | Buffer): string | undefined => {
-    try {
-      const stats = statSync(dir, { throwIfNoEntry: false, bigint: true });
-      return stats?.isDirectory() ? `${stats.dev}:${stats.ino}` : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  const ownDirs = new Set([channelDir(root), stateDir(channelDir(root))].map(identity).filter((id): id is string => id !== undefined));
-  const ownByDir = new Map<string, boolean>(); // by the directory's bytes
-  const owned = (path: Buffer): boolean => {
-    for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1)) {
-      const dir = path.subarray(0, end);
-      const key = dir.toString("hex");
-      if (!ownByDir.has(key)) {
-        const id = identity(Buffer.concat([Buffer.from(`${root}${sep}`), dir]));
-        ownByDir.set(key, id !== undefined && ownDirs.has(id));
-      }
-      if (ownByDir.get(key)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  try {
-    // Each entry is "TAG MODE OBJECT STAGE\tPATH". A lowercase tag is assume-unchanged, S skip-worktree, mode
-    // 160000 a submodule: Git doesn't show changes to the first two, and a submodule can change (or be deinitialized)
-    // without any diff from HEAD.
-    for (const entry of git(["ls-files", "-v", "-s", "-z"])) {
-      if (/^[a-zS] /.test(entry.subarray(0, 2).toString("latin1"))) {
-        return unavailable("a file is marked assume-unchanged or skip-worktree, so Git doesn't show its changes");
-      }
-      if (entry.subarray(2, 9).toString("latin1") === "160000 ") {
-        return unavailable("this repository has a submodule, which pair doesn't cover");
-      }
-    }
-    for (const path of [
-      ...git(["diff", "HEAD", "--name-only", "-z", "--no-renames"]),
-      ...git(["ls-files", "--others", "--exclude-standard", "-z"]).filter((untracked) => !owned(untracked)),
-    ]) {
-      listed.set(path.toString("hex"), path);
-    }
+    ({ head, paths } = gitVisible((args) => execFileSync("git", ["--literal-pathspecs", ...args], { cwd: root, stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1024 * 1024 * 1024 }), root, ownDirs(root)));
   } catch (error) {
-    return unavailable(`git failed: ${errorMessage(error)}`);
+    return unavailable(error instanceof NotCovered ? error.message : `git failed: ${errorMessage(error)}`);
   }
   const hash = createHash("sha256").update(`pair fingerprint 1\0${head}\0`);
   let budget = FINGERPRINT_BYTES;
-  for (const path of [...listed.values()].sort(Buffer.compare)) {
-    const full = Buffer.concat([Buffer.from(`${root}${sep}`), path]);
+  for (const path of paths) {
+    const full = inRoot(root, path);
     hash.update(path).update("\0");
     try {
-      const stats = lstatSync(full, { throwIfNoEntry: false });
+      const stats = statInRoot(root, path);
       if (!stats) {
         hash.update("missing");
+      } else if (isUncovered(root, path, stats)) {
+        return unavailable(`${path.toString()} is a nested repository or another kind of file pair can't cover`);
       } else if (stats.isSymbolicLink()) {
         hash.update("link ").update(readlinkSync(full, { encoding: "buffer" }));
       } else if (stats.isFile()) {
@@ -924,13 +1263,8 @@ function fingerprint(root: string): Fingerprint {
           return unavailable(`the changed and untracked files hold more than ${FINGERPRINT_BYTES} bytes`);
         }
         hash.update(`${stats.mode & 0o111 ? "exec" : "file"} ${createHash("sha256").update(readFileSync(full)).digest("hex")}`);
-      } else if (stats.isDirectory() && path[path.length - 1] !== 0x2f && !existsSync(Buffer.concat([full, Buffer.from(`${sep}.git`)]))) {
-        // A deleted file's path that holds a directory now: Git lists the files in it on their own. Git lists an
-        // untracked nested repository with a trailing /, and one that replaced a tracked file in neither form, so
-        // both go to the next branch, which refuses them.
-        hash.update("dir");
       } else {
-        return unavailable(`${path.toString()} is a nested repository or another kind of file pair can't cover`);
+        hash.update("dir"); // a deleted file's path that holds a directory now: Git lists the files in it on their own
       }
     } catch (error) {
       return unavailable(`can't read ${path.toString()}: ${errorMessage(error)}`);
@@ -938,6 +1272,16 @@ function fingerprint(root: string): Fingerprint {
     hash.update("\0");
   }
   return { kind: "ok", digest: `v1:${hash.digest("hex")}` };
+}
+
+/**
+ * Where pair writes for this worktree as it runs, the auto session's state too: their untracked files are never the
+ * user's work.
+ * ponytail: this worktree's directories only; another worktree's in a shared PAIR_HOME or XDG_STATE_HOME here, and
+ * the state home's latest.json and .pruning, still count. Add them if anyone keeps those homes in a checkout.
+ */
+function ownDirs(root: string): string[] {
+  return [channelDir(root), stateDir(channelDir(root))];
 }
 
 const DIGEST = /^v1:[0-9a-f]{64}$/;
@@ -1242,7 +1586,11 @@ const MAX_CHANNEL_FILE_BYTES = 16 * 1024 * 1024;
  * A regular file's text. Never through a final symlink, never blocked on a FIFO (agents can plant one), and
  * bounded. `single` also refuses a hard link, whose content may be a file the agent couldn't read itself.
  */
-function readRegularFile(path: string, { max = MAX_CHANNEL_FILE_BYTES, single = false } = {}): string {
+function readRegularFile(path: string, options: { max?: number; single?: boolean } = {}): string {
+  return readRegularBytes(path, options).toString("utf8");
+}
+
+function readRegularBytes(path: string, { max = MAX_CHANNEL_FILE_BYTES, single = false }: { max?: number; single?: boolean } = {}): Buffer {
   const fd = openChannelFile(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const stats = fstatSync(fd);
@@ -1260,7 +1608,7 @@ function readRegularFile(path: string, { max = MAX_CHANNEL_FILE_BYTES, single = 
       if (total > max) throw new PairError(`refusing to read ${path}: it is larger than ${max} bytes`);
       chunks.push(chunk.subarray(0, read));
     }
-    return Buffer.concat(chunks).toString("utf8");
+    return Buffer.concat(chunks);
   } finally {
     closeSync(fd);
   }
@@ -1277,10 +1625,13 @@ function realDirectory(path: string): string {
   return path;
 }
 
-function writeChannelFile(path: string, text: string, flags: number, mode?: number): void {
+function writeChannelFile(path: string, content: string | Buffer, flags: number, mode?: number): void {
   const fd = openChannelFile(path, constants.O_WRONLY | constants.O_CREAT | flags, mode);
   try {
-    writeSync(fd, text);
+    const bytes = typeof content === "string" ? Buffer.from(content) : content;
+    for (let written = 0; written < bytes.length;) {
+      written += writeSync(fd, bytes, written);
+    }
   } finally {
     closeSync(fd);
   }
@@ -1980,7 +2331,10 @@ async function serveMcp(): Promise<void> {
 }
 
 function describe(thread: Thread): string {
-  return `${basename(thread.lane)}: ${openState(thread, listMessages(thread))}`;
+  const state = `${basename(thread.lane)}: ${openState(thread, listMessages(thread))}`;
+  const lock = lockOf(thread);
+  const held = lstatSync(lock, { throwIfNoEntry: false });
+  return held ? `${state} · a pair send has held this lane since ${held.mtime.toISOString()}; if none is running here, delete ${lock}` : state;
 }
 
 /** Where an open thread stands, as pair status shows it. */
@@ -2116,6 +2470,7 @@ async function statusJson(channel: string, root: string): Promise<string> {
   });
   return JSON.stringify({
     channel, worktree: root, version: PACKAGE.version, cliPath: CLI_PATH, nodeVersion: process.version, nodePath: process.execPath, lanes,
+    lastApproval: channelAccess(channel, () => lastApproval(channel, root)) ?? null,
     instructions: {
       agents: instructionState(root, join(root, "AGENTS.md"), codexSection(), true),
       skill: instructionState(root, join(root, ".claude", "skills", "pair", "SKILL.md"), claudeSkill()),
@@ -2141,6 +2496,7 @@ function status(channel: string, root: string, served = false): string {
     `cli: ${CLI_PATH}`,
     `node: ${process.version} (${process.execPath})`,
     ...lanes,
+    ...approvalStatus(channelAccess(channel, () => lastApproval(channel, root))),
     "instructions on disk (does not verify what running agents loaded):",
     `  AGENTS.md (pair section): ${agents}`,
     `  .claude/skills/pair/SKILL.md: ${skill}`,
@@ -3263,6 +3619,7 @@ const USAGE = `usage:
   pair wait --as NAME [--timeout seconds]             (prints "no message … yet" on timeout)
   pair status [--json]
   pair history [thread-id]                            (list finished threads, or show any thread)
+  pair diff [thread-id] [--stat] [--full] [-- PATH...]  (what changed since the last review, or since the last approval)
   pair clean --keep N                                 (delete all but the N newest finished threads)
   pair reset [--as NAME] [--dry-run]                  (back up pending lanes; --as selects their author, default: all)
   pair init
@@ -3282,6 +3639,7 @@ environment:
   PAIR_PARTNER           whom a new request goes to without --to (default: claude's or codex's partner)
   PAIR_MAX_ROUNDS        review rounds before a thread is escalated, or a new brainstorm's turns (default 3)
   PAIR_KEEP              finished threads to keep: a number, or all (default 100)
+  PAIR_NO_SNAPSHOT       any value: send doesn't record the files of a review round, so pair diff can't compare them
   PAIR_NO_UPDATE_CHECK   any value turns off automatic npm version checks
   PAIR_AUTO_UPGRADE      any value: pair start installs a newer pair from npm first, then runs with it (not with PAIR_NO_UPDATE_CHECK)
   PAIR_BELL              any value: pair start rings the terminal bell when a review round finishes
@@ -3448,8 +3806,9 @@ ${AS_OPTION}
   status: `usage: pair status [--json]
 
 Show this worktree's channel, the CLI and Node versions and paths, each lane's state, whether the instruction
-files on disk are current, the Codex notification registration, and auto mode, including the
-running round and the last finished one. It doesn't modify the worktree or the channel. --json
+files on disk are current, whether the checkout still has the files of the last approval, the Codex
+notification registration, and auto mode, including the running round and the last finished one. It
+doesn't modify the worktree or the channel. --json
 prints the lanes, instruction states and the auto session's own state as JSON, for scripts.`,
   history: `usage: pair history [THREAD]
 
@@ -3457,6 +3816,27 @@ With no argument, list finished threads, newest first. With THREAD (any unique p
 id), print that thread's messages, including a thread still open in this worktree. It covers this worktree and the repository's other existing
 worktrees (git worktree list), whose threads are marked with their path; their channels are found
 with this shell's PAIR_HOME.`,
+  diff: `usage: pair diff [THREAD] [--stat] [--full] [-- PATH...]
+
+Show what changed around a review, as a diff. While a message waits for review: from the files sent
+in the previous round to the ones sent now, or in round 1 from the last commit, so changes already
+committed aren't in it. While the author owes a response, and after an approval: from the files last
+sent to the checkout now. THREAD is any unique part of a thread id in this worktree; without it,
+pair takes the open review, else the latest approval.
+
+A diff over 32 KiB, about 8,000 tokens, isn't printed: pair lists its files instead, the first 200 of
+them. Name some after --, or pass --full.
+
+Each pair send request and pair send response of a review records the files Git shows: the last
+commit, plus every changed or untracked file that isn't ignored. The copy stays in the thread, and
+pair keeps it for open threads and the latest approval only. It isn't taken without a commit, with a
+submodule, with assume-unchanged or skip-worktree files, when a changed file needs a Git filter
+such as LFS, or when the changes are too large; the message is still sent.
+
+options:
+  --stat                       list the files with their line counts instead
+  --full                       lift both limits, up to 4 MiB
+  -- PATH...                   only these files or directories, relative to the worktree's root`,
   clean: `usage: pair clean --keep N
 
 Delete all but the N newest finished threads. Pair also does this whenever a thread finishes,
@@ -3518,7 +3898,7 @@ options:
   -v, --verbose                show full command lines`,
 };
 
-const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" }, handoff: { type: "string" } } as const;
+const OPTIONS = { as: { type: "string" }, verdict: { type: "string" }, brainstorm: { type: "boolean" }, timeout: { type: "string" }, keep: { type: "string" }, verbose: { type: "boolean", short: "v" }, claude: { type: "string" }, codex: { type: "string" }, grace: { type: "string" }, help: { type: "boolean", short: "h" }, "reviewer-model": { type: "string" }, "reviewer-effort": { type: "string" }, "reviewer-args": { type: "string" }, worktree: { type: "string" }, thread: { type: "string" }, "dry-run": { type: "boolean" }, yes: { type: "boolean", short: "y" }, resume: { type: "boolean" }, purge: { type: "boolean" }, "serve-worktrees": { type: "boolean" }, reviewers: { type: "string" }, to: { type: "string" }, reviewer: { type: "string" }, json: { type: "boolean" }, "max-reviews": { type: "string" }, evidence: { type: "boolean" }, handoff: { type: "string" }, stat: { type: "boolean" }, full: { type: "boolean" } } as const;
 
 async function main(argv: string[]): Promise<number> {
   const { values, positionals, tokens } = parseArgs({
@@ -3562,6 +3942,12 @@ async function main(argv: string[]): Promise<number> {
   }
   if (values.json && command !== "status") {
     throw new PairError("--json is only supported by pair status");
+  }
+  if (values.stat && command !== "diff") {
+    throw new PairError("--stat is only supported by pair diff");
+  }
+  if (values.full && command !== "diff") {
+    throw new PairError("--full is only supported by pair diff");
   }
   if (values.to !== undefined && command !== "send") {
     throw new PairError("--to is only supported by pair send");
@@ -3942,7 +4328,11 @@ async function main(argv: string[]): Promise<number> {
         const misdirected = type === "request" && !process.env.PAIR_AUTO_ROLE ? elsewhereWarning(root, channel, partner) : undefined;
         const unwoken = process.env.PAIR_AUTO_ROLE ? undefined : unwokenWarning(channel, partner);
         const attach = values.evidence ? channelAccess(channel, () => evidenceToAttach(channel, root)) : undefined;
-        console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, attach?.evidence))}`);
+        const notes: string[] = [];
+        console.log(`sent: ${channelAccess(channel, () => send(channel, me, partner, type, body, verdict, values.brainstorm, attach?.evidence, captureForSend(root, (reason) => notes.push(reason))))}`);
+        for (const reason of notes) {
+          console.error(forTerminal(`pair: note: sent without a copy of the files, so pair diff can't show this round: ${oneLine(reason)}`, process.stderr));
+        }
         if (attach?.evidence.kind === "records") {
           const count = attach.evidence.records.length;
           const left = attach.omitted ? ` (${attach.omitted} more left out: a message carries at most ${EVIDENCE_ROWS}, runs that don't count as a pass first)` : "";
@@ -4003,6 +4393,15 @@ async function main(argv: string[]): Promise<number> {
       case "history":
         console.log(forTerminal(channelAccess(channel, () => history(channel, root, rest[0], (text) => console.error(forTerminal(`pair: warning: ${text}`, process.stderr))))));
         return 0;
+      case "diff": {
+        const threads = rest.slice(0, rest.length - passthrough.length);
+        if (threads.length > 1) {
+          throw new PairError("pair diff takes one thread; put paths after --, as in pair diff -- src");
+        }
+        const scope = managedReviewer ? assignedLane(channel) : process.env.PAIR_AUTO_ROLE === "author" ? sessionLane(agent()) : undefined;
+        console.log(forTerminal(diffThread(channel, root, { query: threads[0], scope, stat: values.stat ?? false, full: values.full ?? false, paths: passthrough })));
+        return 0;
+      }
       case "clean":
         console.log(channelAccess(channel, () => clean(channel, values.keep)));
         return 0;

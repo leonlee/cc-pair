@@ -1719,7 +1719,7 @@ export async function startAuto(options: AutoOptions): Promise<number> {
         // The worktree's own .claude settings could run hooks with the user's permissions before any tool rule applies.
         "--setting-sources", "user", ...(options.reviewerArgs.includes("--strict-mcp-config") ? [] : ["--strict-mcp-config"]),
         // Write access to this round's channel only: a user-wide grant to all of pair's home isn't needed.
-        "--settings", JSON.stringify({ sandbox: { filesystem: { allowWrite: [target.channel] } } }), "--allowedTools", ["Read", "Grep", "Glob", ...["pair", bin].flatMap((each) => [`Bash(${each} wait *)`, `Bash(${each} send review *)`, `Bash(${each} history *)`])].join(","), "--", prompt];
+        "--settings", JSON.stringify({ sandbox: { filesystem: { allowWrite: [target.channel] } } }), "--allowedTools", ["Read", "Grep", "Glob", ...["pair", bin].flatMap((each) => [`Bash(${each} wait *)`, `Bash(${each} send review *)`, `Bash(${each} history *)`, `Bash(${each} diff)`, `Bash(${each} diff *)`])].join(","), "--", prompt];
     // pair finds the reviewer's worktree from PAIR_AUTO_ROOT, since a Codex reviewer's commands start outside it.
     const cwd = entry.startDir ?? target.root;
     sendGuardian({ type: "launch", job: { id, executable: paths[reviewer]!, args, cwd, env: { ...childEnv("reviewer"), PAIR_AUTO_MESSAGE: entry.file, PAIR_AUTO_ROOT: target.root }, interactive: false, timeoutMs: state.timeoutMs! } satisfies Job });

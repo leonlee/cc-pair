@@ -54,6 +54,9 @@ for changes by version.
   reviews at once ([Parallel work](#63-parallel-work)).
 - **Test evidence.** `pair test` records a check with a fingerprint of the checkout, so the
   reviewer can credit it instead of re-running it ([Test evidence](#64-test-evidence)).
+- **Changes since the last review.** `pair diff` shows what changed between review rounds, and
+  `pair status` says whether the checkout still has the files that were approved
+  ([Changes between rounds](#65-changes-between-rounds)).
 - **Live reviewer settings.** `pair reviewer` changes the reviewer's model or effort without a
   restart ([Changing the reviewer](#35-changing-the-reviewer)).
 - **Worktrees.** One channel per worktree, so pairs run side by side; `pair start --worktree`
@@ -746,6 +749,60 @@ assume-unchanged or skip-worktree files, pair runs the command but doesn't recor
 command is copied into the thread, so keep secrets out of it. An older pair on the reviewer's side
 delivers the message without its evidence. Windows should work but isn't tested yet.
 
+<a id="65-changes-between-rounds"></a>
+### 6.5. Changes between rounds
+
+`pair send request` and `pair send response` keep a copy of the files under review, so each round can
+be compared with the one before, whatever the author commits, amends or rebases in between. When a
+response arrives, the last line of `pair wait` says how much changed and names the command that shows it:
+
+```
+== next: 2 files changed since round 1 (pair diff 2026-12-28T13-21-15-775Z-3269cc); review it, then: … ==
+```
+
+```sh
+pair diff                     # the open review, else the latest approval
+pair diff --stat              # its files with their line counts
+pair diff 3269cc -- src test  # one thread, only these paths, relative to the worktree's root
+pair diff --full              # everything, up to 4 MiB
+```
+
+A diff over 32 KiB, about 8,000 tokens, isn't printed: pair lists its files instead, up to 200 of them,
+so a large change can't fill an agent's context by accident. Name the paths to read, or pass `--full`.
+
+| Where the thread stands | What `pair diff` compares |
+|---|---|
+| A request awaits its first review | The last commit → the files sent. Changes already committed aren't shown. |
+| A response awaits review | The files sent in the previous round → the files sent now |
+| The author owes a response | The files last sent → the checkout now |
+| Approved | The files last sent → the checkout now, until a newer approval |
+
+An approval covers the files that were sent, not later edits. The author sees on delivery whether the
+checkout still matches them, and `pair status` keeps comparing it with the latest approval:
+
+```
+last approval: 2026-12-28T13-21-15-775Z-3269cc · claude-to-codex · 2026-12-28T13:21:17.096Z · the checkout matches the files sent in round 2
+```
+
+Committing the approved files leaves it matching. Any later change counts, new work and a merge
+included. It's information only: pair doesn't block anything.
+
+The copy is what `git add -A` would leave to commit: the last commit plus every changed or untracked
+file that isn't ignored. pair stores the changed files' content in the thread's directory, and
+`pair diff` shows it to the reviewer, so untracked files with secrets SHOULD be ignored by Git. It
+keeps the copies of open threads and of the latest approval, and empties the others when a thread
+finishes, an escalated one's included; `pair reset` moves a thread's copies into its backup. Set
+`PAIR_NO_SNAPSHOT` to turn this off.
+
+pair adds and changes nothing in `.git` for it (Git may renew file times there) and runs no Git hook,
+filter or external diff. It sends the message without a copy, and says why, with a submodule, with
+assume-unchanged or skip-worktree files, with a nested repository, when a changed file that isn't staged
+needs a Git filter such as LFS, when Git can't read part of the worktree or refuses a file's name
+(such as one under `git~1`), when the files to read are over 64 MiB or the copy over 16 MiB
+compressed, when the copy can't be stored, or when Git takes over 30 seconds. If it names a filter
+for a file you didn't change, `git status` usually clears that. Without a commit there's nothing to
+compare, and nothing is said.
+
 <a id="5-worktrees"></a>
 <a id="52-worktrees"></a>
 <a id="6-worktrees-in-manual-mode"></a>
@@ -809,6 +866,7 @@ pair send <request|review|response> --as NAME [--to NAME] [--brainstorm] [--evid
 pair test <command>          # run a check and record its result for send --evidence
 pair wait --as NAME [--timeout seconds]   # default 540; prints "no message … yet"
 pair status [--json]
+pair diff [thread-id] [--stat] [--full] [-- PATH...]   # what changed since the last review or approval
 pair history [thread-id]     # finished threads in this repository's worktrees, or one by any part of its id
 pair clean --keep N          # delete all but the N newest finished threads
 pair reset [--as NAME] [--dry-run]
@@ -821,7 +879,8 @@ pair help [command]          # same as pair <command> --help
 ```
 
 `pair status` reports the channel, the worktree, the version, each lane's state (the two default
-lanes, and any other lane in the channel), the instruction files on disk, the Codex registrations,
+lanes, and any other lane in the channel), the latest approval and whether the checkout still
+matches it ([Changes between rounds](#65-changes-between-rounds)), the instruction files on disk, the Codex registrations,
 who runs a manual `pair wait` there, and the auto session:
 
 ```
@@ -832,6 +891,7 @@ cli: /Users/you/.nvm/versions/node/v22.17.0/lib/node_modules/claude-codex-pair/d
 node: v22.17.0 (/Users/you/.nvm/versions/node/v22.17.0/bin/node)
 claude-to-codex: brainstorm awaiting-review (round 1, codex's turn)
 codex-to-claude: idle
+last approval: 2026-11-05T09-12-44-120Z-5b1c07 · claude-to-codex · 2026-11-05T09:20:03.518Z · the checkout differs from the files sent in round 2 in 3 files (pair diff 2026-11-05T09-12-44-120Z-5b1c07)
 instructions on disk (does not verify what running agents loaded):
   AGENTS.md (pair section): current
   .claude/skills/pair/SKILL.md: current
@@ -960,6 +1020,7 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
 | `PAIR_PARTNER` | the default partner | Whom a new request goes to without `--to` ([Participants](#4-participants)) |
 | `PAIR_MAX_ROUNDS` | `3` | Review rounds before escalation; a brainstorm's turns, fixed when it opens |
 | `PAIR_KEEP` | `100` | Finished threads kept; `all` keeps every thread, `0` none |
+| `PAIR_NO_SNAPSHOT` | unset | Any value: sends keep no copy of the files under review ([Changes between rounds](#65-changes-between-rounds)) |
 | `PAIR_NO_UPDATE_CHECK` | unset | Any value disables automatic npm release checks |
 | `PAIR_AUTO_UPGRADE` | unset | Any value: `pair start` installs a newer release first ([Upgrade](#92-upgrade)); needs the npm release check |
 | `PAIR_BELL` | unset | Any value: `pair start` rings the terminal bell when a review round finishes |
@@ -971,8 +1032,8 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
 
 - **Managed reviewers.** Codex runs with its `workspace-write` sandbox plus channel access; source
   edits are forbidden by its instructions, not by the OS. Claude runs with `dontAsk`, so beyond your
-  configured permissions it may only read, search, and run `pair wait`, `pair send review` and
-  `pair history` (to read a spec review a request cites). It loads only your user settings
+  configured permissions it may only read, search, and run `pair wait`, `pair send review`,
+  `pair history` (to read a spec review a request cites) and `pair diff`. It loads only your user settings
   (`--setting-sources user`) and no MCP servers (`--strict-mcp-config`), so a branch's
   `.claude/settings.json` can't run hooks or add permissions when a review starts; it's told to read
   the worktree's `CLAUDE.md` for the project's conventions. Codex loads a worktree's
@@ -981,7 +1042,7 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
   worktree and channel added as writable, and tells it where the worktree is and to read its
   `AGENTS.md`. If a `.codex` sits anywhere on that directory's path (say, `XDG_STATE_HOME` inside
   a repository that has one), pair refuses the round and says so. Pair itself refuses every reviewer command
-  except `wait`, `send`, `status` and `history`, and a reviewer never refreshes instruction files.
+  except `wait`, `send`, `status`, `history` and `diff`, and a reviewer never refreshes instruction files.
   These guard against mistakes and casual prompt injection, not a determined agent: the role comes
   from an environment variable, and the Codex sandbox can write the channel.
 - **No loosening.** Auto mode passes neither CLI's permission-bypass flags to reviewers, and
@@ -998,7 +1059,14 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
   When resuming a Codex author on 0.178.0 or later, pair relies on the conversation's saved
   roots. A conversation started with `--serve-worktrees` keeps pair's home writable even if
   you omit the flag on resume.
-- **Terminal output.** `pair wait`, `pair history` and `pair status` show agent-written control
+- **Copies of the files under review.** The channel holds the content of changed and untracked files
+  while a thread is open, and for the latest approval, readable by your user only. pair reads a copy
+  as a bounded regular file, and Git checks its objects while importing it into a private temporary
+  directory: the channel is never used as a Git repository
+  ([Changes between rounds](#65-changes-between-rounds)). Rules that keep an agent from reading a file,
+  such as Claude's `Read(**/*.key)`, don't cover its copy: `pair diff` prints any changed or untracked
+  file the author's `pair send` could read. Have Git ignore untracked secrets, or set `PAIR_NO_SNAPSHOT`.
+- **Terminal output.** `pair wait`, `pair history`, `pair diff` and `pair status` show agent-written control
   characters escaped when they print to a terminal, so a message can't drive the terminal; so do
   pair's errors and warnings on a terminal's stderr, which can quote channel data. Piped output,
   which agents read, is unchanged.

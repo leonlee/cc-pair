@@ -160,6 +160,7 @@ When you own the pair loop and finish a task, including integrating any delegate
    EOF
    ```
    For each fix, name the check that covers it, so your partner can focus on what changed.
+   Your partner can see every change since its last review, so mention the ones no finding asked for.
    Then go back to step 2.
 4. Stop when `wait` reports the thread approved. If it reports ESCALATED, stop and ask the user.
 
@@ -187,6 +188,9 @@ request can cite the thread ID.
 
 Loop: wait for a message (see How to wait), review, send your review, then wait again.
 
+Run each `pair` command as its own command, with the program name written out: a permission rule can
+refuse one that is chained with other commands or run through a shell variable.
+
 - On a request, read the listed files in the repo and review the change. In your review, say which
   checks you ran yourself, and treat the request's Validation as the author's claim, not yours.
 - On a request or response whose `== pair:` header ends with `· with evidence`, pair shows the
@@ -200,6 +204,15 @@ Loop: wait for a message (see How to wait), review, send your review, then wait 
   Evidence pair marks stale, unverified or
   unavailable, a run pair says doesn't count, and a command whose status a pipe or `||` decides
   (`npm test | tail -5`) count only as the author's claim.
+- When the `== next:` line names `pair diff <id>`, run it: it shows what changed since your last
+  review, or on a first request the changes that weren't committed yet. Start there on a response, and
+  look for changes the author didn't mention. If the diff is long, it only lists the files: read the
+  ones that matter with `-- <path>`, or `--full -- <path>` for one that is long itself. If the list
+  ends in `...`, `--stat --full` lists the rest. It doesn't show work the author had already committed
+  before the first request, or ignored files. If it says that binary files differ for one that
+  should be text, read the file: Git attributes can hide its changes. If the line says the checkout
+  changed since the message was sent, say in your review which version you read. If it says pair can't
+  show the changes, read the files.
 - On a request to review a spec or plan, review the document, not code. Look for requirements that
   are ambiguous or contradict each other, missing edge cases and error handling, acceptance criteria
   that can't be tested, scope beyond or short of the stated goal, and plans the current code can't
@@ -215,8 +228,9 @@ Loop: wait for a message (see How to wait), review, send your review, then wait 
   clear or when the `== next:` line says it's the last round. A complete reply lists the options
   considered, your recommendation and the open decisions. A brainstorm has no findings and never
   escalates.
-- On a response, re-check fixed findings and judge each rejection on its merits. Accept good
-  reasons. Re-raise only with a counter-argument. Don't add new nitpicks in later rounds.
+- On a response, re-check fixed findings, check the other changes since your last review, and judge
+  each rejection on its merits. Accept good reasons. Re-raise only with a counter-argument. Don't add
+  new nitpicks in later rounds.
 
 ```
 pair send review --as {{AGENT}} --to {{PARTNER}} --verdict changes - <<'EOF'
