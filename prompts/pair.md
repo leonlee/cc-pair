@@ -209,9 +209,10 @@ refuse one that is chained with other commands or run through a shell variable.
   look for changes the author didn't mention. If the diff is long, it only lists the files: read the
   ones that matter with `-- <path>`, or `--full -- <path>` for one that is long itself. If the list
   ends in `...`, `--stat --full` lists the rest. It doesn't show work the author had already committed
-  before the first request, or ignored files. If the line says the checkout changed since the message
-  was sent, say in your review which version you read. If it says pair can't show the changes, read
-  the files.
+  before the first request, or ignored files. If it says that binary files differ for one that
+  should be text, read the file: Git attributes can hide its changes. If the line says the checkout
+  changed since the message was sent, say in your review which version you read. If it says pair can't
+  show the changes, read the files.
 - On a request to review a spec or plan, review the document, not code. Look for requirements that
   are ambiguous or contradict each other, missing edge cases and error handling, acceptance criteria
   that can't be tested, scope beyond or short of the stated goal, and plans the current code can't

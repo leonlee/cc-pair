@@ -16,7 +16,8 @@
   a submodule, or when an unstaged change needs a Git filter such as LFS, the message is sent without
   one, and `pair send` says why.
 - Two `pair send` commands at once can no longer open two threads in one lane or overwrite each other's
-  message: the later one is refused.
+  message: the later one is refused. If a killed one leaves its lane locked, `pair status` names the file
+  to delete.
 
 ## 0.13.3 (2026-12-18)
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, closeSync, existsSync, linkSync, openSync, lstatSync, utimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, linkSync, openSync, lstatSync, utimesSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createServer } from "node:net";
@@ -3136,4 +3136,134 @@ test("pair diff asks for a thread when several reviews are open, and leaves pair
   assert.match(others, /1 file differs ==\n a\.txt \| /, "the first thread's messages aren't the user's work");
   assert.match(run(["diff", first, second], undefined, inside).out, /pair diff takes one thread; put paths after --/);
   assert.match(run(["diff", "nope"], undefined, inside).out, /no thread here matches "nope"/);
+});
+
+test("a file Git refuses to store fails the copy instead of missing from it", () => {
+  const { root, ok, run, write, author, review, next } = repository();
+  const refused = /git update-index may have left files out: Ignoring path /;
+  write("a.txt", "changed\n");
+  author("request");
+  review("approve");
+  assert.match(next("claude"), /the checkout matches/);
+  const names = [
+    ["git~1/payload.sh", () => { mkdirSync(join(root, "git~1")); write("git~1/payload.sh", "x\n"); }, "git~1"],
+    ["the warning pair allows", () => { mkdirSync(join(root, "git~1")); write("git~1/warning: could not freshen shared index ", "x\n"); }, "git~1"],
+    [".git./payload.sh", () => { mkdirSync(join(root, ".git.")); write(".git./payload.sh", "x\n"); }, ".git."],
+    [".gitmodules", () => symlinkSync("a.txt", join(root, ".gitmodules")), ".gitmodules"],
+  ];
+  for (const [name, plant, top] of names) {
+    plant();
+    assert.match(ok(["status"]), /last approval: .* · can't compare the checkout with it: git update-index may have left files out/, name);
+    assert.match(run(["diff"]).out, refused, name);
+    rmSync(join(root, top), { recursive: true });
+  }
+  names[0][1]();
+  assert.match(author("request"), /^sent: [^]*note: sent without a copy of the files, [^\n]*: git update-index may have left files out: Ignoring path git~1\/payload\.sh/);
+});
+
+test("a git command that fails is reported, not taken for no filter or no commit", () => {
+  const { base, root, env, git, ok, write, review, next } = repository();
+  const ran = join(base, "filter-ran");
+  git("config", "filter.up.clean", `sh -c 'echo ran >> "${ran}"; cat'`);
+  write(".gitattributes", "*.up filter=up\n");
+  write("x.up", "low\n");
+  const real = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  const bin = join(base, "bin");
+  mkdirSync(bin);
+  /** Sends a request with a git that fails from the `nth` command matching `pattern` on. */
+  const failing = (pattern, nth) => {
+    const count = join(base, "count");
+    rmSync(count, { force: true });
+    writeFileSync(join(bin, "git"), `#!/bin/sh\ncase "$*" in ${pattern}) echo x >> "${count}"; [ "$(wc -l < "${count}")" -ge ${nth} ] && { echo "fatal: broken" >&2; exit 128; };; esac\nexec "${real}" "$@"\n`);
+    chmodSync(join(bin, "git"), 0o755);
+    const sent = ok(["send", "request", "--as", "claude", "-"], "x", { PATH: `${bin}:${env.PATH}` });
+    review("approve");
+    next("claude");
+    return sent;
+  };
+  assert.match(failing("*--get-regexp*", 1), /note: sent without a copy of the files, [^\n]*: git config failed: fatal: broken/);
+  assert.ok(!existsSync(ran), "a filter pair couldn't list doesn't run");
+  for (const nth of [1, 2]) {
+    assert.match(failing("*HEAD^{commit}*", nth), /note: sent without a copy of the files, [^\n]*: git rev-parse failed: fatal: broken/, `HEAD lookup ${nth}`);
+  }
+  // Git says the same of a commit it can't read as of a branch without one.
+  const send = () => ok(["send", "request", "--as", "claude", "-"], "x");
+  const commit = git("rev-parse", "HEAD");
+  const object = join(root, ".git", "objects", commit.slice(0, 2), commit.slice(2));
+  renameSync(object, join(base, "commit"));
+  assert.match(send(), /note: sent without a copy of the files, [^\n]*: git can't read the last commit\n/);
+  renameSync(join(base, "commit"), object);
+  review("approve");
+  next("claude");
+  git("checkout", "-q", "--orphan", "unborn");
+  assert.doesNotMatch(send(), /note:/, "without a commit there's nothing to compare");
+  review("approve");
+  next("claude");
+  renameSync(join(root, ".git"), join(base, "moved.git"));
+  assert.doesNotMatch(send(), /note:/, "nor outside a repository");
+});
+
+test("what a killed send or cleanup leaves behind hides no approval, stops no diff and is emptied", () => {
+  const { base, env, ok, run, write, author, review, next, packs, threadOf } = repository();
+  const channel = () => join(env.PAIR_HOME, readdirSync(env.PAIR_HOME)[0]);
+  const finish = () => {
+    const id = threadOf(author("request"));
+    review("approve");
+    next("claude");
+    return id;
+  };
+  write("a.txt", "one\n");
+  const id = finish();
+  // Cleanups killed after they deleted all of a thread's files, or some: the newest directories, by their time.
+  const archived = (thread) => join(channel(), "archive", `${thread}-claude-to-codex-approved`);
+  for (const [thread, left] of [["2999-01-01T00-00-00-000Z-aaaaaa", []], ["2999-01-01T00-00-00-000Z-dddddd", ["002-review.md"]]]) {
+    mkdirSync(archived(thread));
+    left.forEach((name) => copyFileSync(join(archived(id), name), join(archived(thread), name)));
+    utimesSync(archived(thread), new Date("2999-01-01"), new Date("2999-01-01"));
+    assert.equal(run(["diff", thread]).out, `pair: thread ${thread} has no request or response left to compare\n`);
+  }
+  assert.match(ok(["status"]), new RegExp(`last approval: ${id} · `));
+  assert.match(ok(["diff"]), new RegExp(`^== pair diff ${id} · .* · no files differ ==`));
+  // A message pair can't read in another lane, whose thread's ID ends like the first one's.
+  const corrupt = join(channel(), "codex-to-claude", `2999-01-01T00-00-00-000Z-bbbb${id.slice(-2)}`);
+  mkdirSync(corrupt, { recursive: true });
+  writeFileSync(join(corrupt, "001-request.md"), "damaged");
+  assert.match(ok(["diff", id]), new RegExp(`^== pair diff ${id} `));
+  for (const args of [["diff"], ["diff", "bbbb"], ["diff", id.slice(-2)]]) {
+    assert.match(run(args).out, /^pair: corrupt message /, "it may be the thread that was asked for");
+  }
+  assert.equal(run(["diff", "nope"]).out, 'pair: no thread here matches "nope"\n');
+  rmSync(corrupt, { recursive: true });
+  writeFileSync(join(channel(), "codex-to-claude", "001-request.md"), "the old layout, without an ID");
+  assert.match(ok(["diff", id]), new RegExp(`^== pair diff ${id} `));
+  assert.match(run(["diff", "nope"]).out, /still uses the old flat layout/);
+  rmSync(join(channel(), "codex-to-claude"), { recursive: true });
+  // A send killed before its message was in place.
+  const lane = join(channel(), "claude-to-codex");
+  const unsent = join(lane, "2026-01-01T00-00-00-000Z-cccccc");
+  mkdirSync(unsent);
+  const partial = ".001.pack.0123456789ab.tmp";
+  writeFileSync(join(unsent, "001.pack"), "stored");
+  writeFileSync(join(unsent, partial), "stored");
+  writeFileSync(join(lane, ".sending"), "");
+  assert.match(ok(["status"]), /^claude-to-codex: idle · a pair send has held this lane since \S+Z; if none is running here, delete \S+\.sending$/m);
+  rmSync(join(lane, ".sending"));
+  assert.match(ok(["status"]), /^claude-to-codex: idle$/m);
+  const current = threadOf(author("request"));
+  assert.deepEqual([lstatSync(join(unsent, "001.pack")).size, lstatSync(join(unsent, partial)).size], [0, 0]);
+  writeFileSync(join(lane, current, partial), "stored");
+  review("approve");
+  next("claude");
+  assert.deepEqual(packs().map((path) => basename(dirname(path))), [`${current}-claude-to-codex-approved`], "the empty directory doesn't take the approval's place");
+  assert.equal(lstatSync(join(channel(), "archive", `${current}-claude-to-codex-approved`, partial)).size, 0);
+});
+
+test("pair diff shows a file name as it is, and says how to see part of a diff that is too long", () => {
+  const { ok, run, write, author } = repository();
+  write("新文件.txt", "x\n");
+  write("huge.txt", "0123456789abcde\n".repeat(300_000));
+  author("request");
+  assert.match(ok(["diff", "--stat"]), /^ 新文件\.txt +\| +1 \+$/m);
+  assert.match(ok(["diff", "--full", "--", "新文件.txt"]), /^\+\+\+ b\/新文件\.txt$/m);
+  assert.match(run(["diff", "--full"]).out, /printed more than 4194304 bytes; name paths after -- to see some of it\n$/);
 });

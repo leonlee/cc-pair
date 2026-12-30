@@ -788,18 +788,20 @@ Committing the approved files leaves it matching. Any later change counts, new w
 included. It's information only: pair doesn't block anything.
 
 The copy is what `git add -A` would leave to commit: the last commit plus every changed or untracked
-file that isn't ignored. pair stores the changed files' content in the thread's directory, so
-untracked files with secrets SHOULD be ignored by Git. It keeps the copies of open threads
-and of the latest approval, and empties the others when a thread finishes, an escalated one's
-included; `pair reset` moves a thread's copies into its backup. Set `PAIR_NO_SNAPSHOT` to turn this off.
+file that isn't ignored. pair stores the changed files' content in the thread's directory, and
+`pair diff` shows it to the reviewer, so untracked files with secrets SHOULD be ignored by Git. It
+keeps the copies of open threads and of the latest approval, and empties the others when a thread
+finishes, an escalated one's included; `pair reset` moves a thread's copies into its backup. Set
+`PAIR_NO_SNAPSHOT` to turn this off.
 
 pair adds and changes nothing in `.git` for it (Git may renew file times there) and runs no Git hook,
 filter or external diff. It sends the message without a copy, and says why, with a submodule, with
 assume-unchanged or skip-worktree files, with a nested repository, when a changed file that isn't staged
-needs a Git filter such as LFS, when Git can't read part of the worktree, when the files to read are
-over 64 MiB or the copy over 16 MiB compressed, when the copy can't be stored, or when Git takes over
-30 seconds. If it names a filter for a file you didn't change, `git status` usually clears that. Without a commit
-there's nothing to compare, and nothing is said.
+needs a Git filter such as LFS, when Git can't read part of the worktree or refuses a file's name
+(such as one under `git~1`), when the files to read are over 64 MiB or the copy over 16 MiB
+compressed, when the copy can't be stored, or when Git takes over 30 seconds. If it names a filter
+for a file you didn't change, `git status` usually clears that. Without a commit there's nothing to
+compare, and nothing is said.
 
 <a id="5-worktrees"></a>
 <a id="52-worktrees"></a>
@@ -1061,7 +1063,9 @@ terminal ([Participants](#4-participants)); `pair start` does this for the agent
   while a thread is open, and for the latest approval, readable by your user only. pair reads a copy
   as a bounded regular file, and Git checks its objects while importing it into a private temporary
   directory: the channel is never used as a Git repository
-  ([Changes between rounds](#65-changes-between-rounds)).
+  ([Changes between rounds](#65-changes-between-rounds)). Rules that keep an agent from reading a file,
+  such as Claude's `Read(**/*.key)`, don't cover its copy: `pair diff` prints any changed or untracked
+  file the author's `pair send` could read. Have Git ignore untracked secrets, or set `PAIR_NO_SNAPSHOT`.
 - **Terminal output.** `pair wait`, `pair history`, `pair diff` and `pair status` show agent-written control
   characters escaped when they print to a terminal, so a message can't drive the terminal; so do
   pair's errors and warnings on a terminal's stderr, which can quote channel data. Piped output,

@@ -313,8 +313,8 @@ an approval checked against the checkout. Designed in brainstorm thread
 - **Listing.** `git diff` saves refreshed file times, whatever `GIT_OPTIONAL_LOCKS` says, and its lock
   could fail a Git command the user runs meanwhile: the copy avoids that too. It is dated just
   before the original, since with a newer copy Git misses a same-size edit made in the tick the
-  original was written. Git exits with 0 after skipping a directory it can't open, so a warning
-  fails the listing.
+  original was written. Git exits with 0 after skipping a directory it can't open, or a name it refuses
+  to store (`git~1/x`, which `git add` rejects), so a warning fails the listing and the update.
 - **Storage.** `snapshot: {"tree","base"}` in the message and `NNN.pack` beside it, written first.
   The pack holds what the tree adds to `base`, HEAD's tree. Excluding HEAD's commit instead would
   pack every unchanged file. Nothing is added to `.git` (a Codex author can't write it), so the
@@ -341,10 +341,12 @@ an approval checked against the checkout. Designed in brainstorm thread
   taken before that, so a response is also refused if another round passed meanwhile. A send that
   waits 5 seconds for the lane fails, sending nothing, and names the file. It never takes the lock
   over: a stopped or slow send looks like a killed one, and would go on to overwrite a message. A
-  killed one's lock has to be deleted by hand.
+  killed one's lock has to be deleted by hand; `pair status` shows it.
 - **Retention.** Archiving a thread empties every archived pack but the last submission's of the latest
   approval. Deleting one would change its directory's modification time, by which history and cleanup
-  order threads, and a concurrent cleanup could take an old thread for the latest approval.
+  order threads, and a concurrent cleanup could take an old thread for the latest approval. What a
+  killed send stored is emptied too: with its thread, or by the lane's next request if it never
+  wrote the message.
 - **Best effort.** Any failure to take or store a snapshot sends the message without one. Each capture or
   comparison has 30 seconds. A killed one leaves its scratch directory, which only the user can
   read, to the system's cleanup of temporary files.

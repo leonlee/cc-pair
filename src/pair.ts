@@ -46,7 +46,7 @@ const DEFAULT_KEEP = 100; // finished threads kept by auto-pruning
 const DEFAULT_WAIT_SECONDS = 540; // stays under Claude Code's 10-minute Bash cap
 const POLL_MS = 1000;
 const MESSAGE_FILE = /^(\d{3})-(request|review|response)\.md$/;
-const PACK_FILE = /^\d{3}\.pack$/; // the files message NNN was sent with
+const PACK_FILE = /^(?:\d{3}\.pack|\.\d{3}\.pack\.[0-9a-f]{12}\.tmp)$/; // the files message NNN was sent with, or what a killed send wrote of them
 // archive/<thread id>-<author>-to-<reviewer>-<outcome>; the id starts with a timestamp
 const ARCHIVED_THREAD = /^(.+)-([a-z][a-z0-9_]{0,31})-to-([a-z][a-z0-9_]{0,31})-(approved|escalated|completed)$/;
 const PAIR_SECTION = /<!-- pair:start -->[\s\S]*?<!-- pair:end -->\n?/;
@@ -564,6 +564,11 @@ function emptyFile(path: string): void {
   }
 }
 
+/** Whether a file name is a request's or a response's, the messages sent with files. */
+function isSubmission(name: string): boolean {
+  return MESSAGE_FILE.test(name) && !name.endsWith("-review.md");
+}
+
 /**
  * Empties the stored files of every archived thread except the latest approval's last submission, which pair status
  * and pair diff compare the checkout with. Open threads keep theirs. Emptied, not deleted: a directory's time
@@ -577,8 +582,8 @@ function dropSnapshots(channel: string): void {
       const names = readdirSync(entry.dir);
       let keep: string | undefined;
       if (!kept && entry.outcome === "approved") {
-        kept = true;
-        const last = names.filter((name) => MESSAGE_FILE.test(name) && !name.endsWith("-review.md")).sort().at(-1);
+        const last = names.filter(isSubmission).sort().at(-1); // none in what a killed cleanup left of a thread
+        kept = last !== undefined;
         keep = last && `${last.slice(0, 3)}.pack`;
       }
       for (const name of names.filter((each) => PACK_FILE.test(each) && each !== keep)) {
@@ -589,6 +594,21 @@ function dropSnapshots(channel: string): void {
         throw error;
       }
     }
+  }
+}
+
+/** Empties the files a killed send stored for a request it never wrote. The caller holds the lane, so no send is storing any now. */
+function dropUnsent(lane: string): void {
+  try {
+    for (const entry of readdirSync(lane, { withFileTypes: true }).filter((each) => each.isDirectory())) {
+      const dir = join(lane, entry.name);
+      const names = readdirSync(dir);
+      if (!names.some((name) => MESSAGE_FILE.test(name))) {
+        names.filter((name) => PACK_FILE.test(name)).forEach((name) => emptyFile(join(dir, name)));
+      }
+    }
+  } catch {
+    // Housekeeping: it never blocks a request, and the next one tries again.
   }
 }
 
@@ -698,6 +718,7 @@ function send(channel: string, me: Agent, partner: Agent, type: MessageType, bod
       if (state.kind === "closed") {
         archive(channel, state.last);
       }
+      dropUnsent(thread.lane);
       // Fixed now, so the budget can't differ between the agents' shells or change after a restart. Rounds are whole.
       const opening = brainstorm ? { status: "brainstorming" as const, budget: Math.ceil(maxRounds()) } : { status: "open" as const };
       return writeMessage(join(thread.lane, newThreadId()), 1, { from: me, type, round: 1, ...opening, evidence }, body, captured, capture?.note);
@@ -713,12 +734,16 @@ function send(channel: string, me: Agent, partner: Agent, type: MessageType, bod
 
 const LANE_WAIT_MS = 5000; // a send holds its lane for milliseconds
 
+function lockOf(thread: Thread): string {
+  return join(realDirectory(thread.lane), ".sending");
+}
+
 /**
  * Runs `publish`, from its look at whose turn it is to the message in place, while no other send writes to the lane.
  * A lock is never taken over: a stopped or slow send looks like a killed one, and would go on to overwrite a message.
  */
 function holdingLane<T>(thread: Thread, publish: () => T): T {
-  const lock = join(realDirectory(thread.lane), ".sending");
+  const lock = lockOf(thread);
   for (const deadline = Date.now() + LANE_WAIT_MS; ;) {
     try {
       writeChannelFile(lock, "", constants.O_EXCL);
@@ -1011,11 +1036,16 @@ interface LastApproval {
   reason?: string; // why it's unknown
 }
 
+/** Passes over what a killed cleanup left of a thread, with nothing in it to compare. */
+function latestApproval(finished: ArchivedThread[]): ArchivedThread | undefined {
+  return finished.find((each) => each.outcome === "approved" && readdirOrEmpty(each.dir).some(({ name }) => isSubmission(name)));
+}
+
 /** For pair status, so nothing wrong with the archive or the thread stops it: pair history reports that. */
 function lastApproval(channel: string, root: string): LastApproval | undefined {
   let entry: ArchivedThread | undefined;
   try {
-    entry = finishedThreads(channel).find((each) => each.outcome === "approved");
+    entry = latestApproval(finishedThreads(channel));
   } catch {
     return undefined;
   }
@@ -1047,13 +1077,35 @@ function approvalStatus(approval: LastApproval | undefined): string[] {
   return [`last approval: ${thread} · ${lane} · ${finishedAt} · ${state}`];
 }
 
+/** The ID of a lane's current thread, if the lane can be listed. */
+function currentThreadId(thread: Thread): string | undefined {
+  try {
+    return basename(currentThreadDir(thread) ?? "");
+  } catch {
+    return undefined;
+  }
+}
+
 /** The thread pair diff compares: the one named, else this session's or the only open review, else the latest approval. */
 function threadToDiff(channel: string, query: string | undefined, scope: Thread | undefined): { id: string; messages: Message[] } {
+  let unreadable: unknown;
   const open = lanesOf(channel).flatMap((thread) => {
     if (query === undefined && scope && scope.lane !== thread.lane) {
       return [];
     }
-    const messages = listMessages(thread);
+    let messages: Message[];
+    try {
+      messages = listMessages(thread);
+    } catch (error) {
+      const id = currentThreadId(thread);
+      if (query === undefined || id?.includes(query)) {
+        throw error; // it is, or may be, the thread asked for
+      }
+      if (id === undefined) {
+        unreadable ??= error;
+      }
+      return [];
+    }
     const state = stateOf(messages);
     return state.kind === "idle" || state.kind === "closed" ? [] : [{ id: basename(dirname(state.last.file)), messages }];
   });
@@ -1062,6 +1114,9 @@ function threadToDiff(channel: string, query: string | undefined, scope: Thread 
   const found = query === undefined
     ? open.filter(({ messages }) => kindOf(messages[0].status) === "review")
     : open.filter(({ id }) => id.includes(query));
+  if (unreadable !== undefined && found.length + named.length === 0) {
+    throw unreadable;
+  }
   if (found.length + named.length > 1) {
     const ids = [...found, ...named].map(({ id }) => `\n  ${id}`).join("");
     throw new PairError(query === undefined ? `more than one review is open; name one, as in pair diff ID:${ids}` : `${found.length + named.length} threads match "${query}"${ids}`);
@@ -1069,7 +1124,7 @@ function threadToDiff(channel: string, query: string | undefined, scope: Thread 
   if (found[0]) {
     return found[0];
   }
-  const entry = query === undefined ? finished.find((each) => each.outcome === "approved") : named[0];
+  const entry = query === undefined ? latestApproval(finished) : named[0];
   const messages = entry && readArchived(entry);
   if (!entry || !messages) {
     throw new PairError(query === undefined ? "nothing to compare: no review is open here, and none was approved" : `no thread here matches "${query}"`);
@@ -1080,11 +1135,14 @@ function threadToDiff(channel: string, query: string | undefined, scope: Thread 
 /** pair diff: between the last two submissions while the reviewer has the turn, else from the last one to the checkout. */
 function diffThread(channel: string, root: string, options: { query?: string; scope?: Thread; stat: boolean; full: boolean; paths: string[] }): string {
   const { id, messages } = channelAccess(channel, () => threadToDiff(channel, options.query, options.scope));
-  if (kindOf(messages[0].status) !== "review") {
+  const submissions = messages.filter((message) => message.type !== "review");
+  const current = submissions.at(-1);
+  if (!current) {
+    throw new PairError(`thread ${id} has no request or response left to compare`);
+  }
+  if (kindOf(current.status) !== "review") {
     throw new PairError(`thread ${id} is a brainstorm: it has no files to compare`);
   }
-  const submissions = messages.filter((message) => message.type !== "review");
-  const current = submissions[submissions.length - 1];
   const previous = submissions.at(-2);
   const sent = (message: Message): string => `files sent in round ${message.round}`;
   try {
@@ -1102,8 +1160,11 @@ function diffThread(channel: string, root: string, options: { query?: string; sc
       try {
         return `${header}\n${read(options.stat) || "(none of them under the given paths)"}`;
       } catch (error) {
-        if (!(error instanceof TooLong) || options.stat || options.full) {
+        if (!(error instanceof TooLong)) {
           throw error;
+        }
+        if (options.stat || options.full) {
+          throw new TooLong(`${error.message}; name paths after -- to see some of it`);
         }
         return `${header}\n(over 32 KiB, so this only lists the files: pair diff ${id} -- PATH shows some of them, and --full everything)\n${read(true)}`;
       }
@@ -2270,7 +2331,10 @@ async function serveMcp(): Promise<void> {
 }
 
 function describe(thread: Thread): string {
-  return `${basename(thread.lane)}: ${openState(thread, listMessages(thread))}`;
+  const state = `${basename(thread.lane)}: ${openState(thread, listMessages(thread))}`;
+  const lock = lockOf(thread);
+  const held = lstatSync(lock, { throwIfNoEntry: false });
+  return held ? `${state} · a pair send has held this lane since ${held.mtime.toISOString()}; if none is running here, delete ${lock}` : state;
 }
 
 /** Where an open thread stands, as pair status shows it. */

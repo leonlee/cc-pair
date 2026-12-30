@@ -7,6 +7,12 @@ import { join, resolve, sep } from "node:path";
 export class NotCovered extends Error {}
 /** Git printed more than pair reads. */
 export class TooLong extends NotCovered {}
+/** Git ran and failed; the status is null when it couldn't run or was killed. */
+class GitFailed extends NotCovered {
+  constructor(message: string, readonly status: number | null) {
+    super(message);
+  }
+}
 export const NO_COMMIT = "this worktree has no commit yet, or isn't a git repository";
 
 /** The files a request or response was sent with: a Git tree, and the tree of the commit it was made on. */
@@ -41,11 +47,25 @@ export function splitNul(bytes: Buffer): Buffer[] {
 }
 
 function headCommit(git: (args: string[]) => Buffer): string {
+  const lookup = (name: string): string => git(["rev-parse", "--verify", "--quiet", name]).toString("utf8").trim();
+  // A send doesn't mention NO_COMMIT, so any other failure withSnapshots reports, such as a timeout, stays itself.
+  const unlessAbsent = (error: unknown): void => {
+    if (error instanceof NotCovered && !(error instanceof GitFailed && (error.status === 1 || error.message.includes("not a git repository")))) {
+      throw error;
+    }
+  };
   try {
-    return git(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).toString("utf8").trim();
-  } catch {
+    return lookup("HEAD^{commit}");
+  } catch (error) {
+    unlessAbsent(error);
+  }
+  try {
+    lookup("HEAD"); // names a commit even if git can't read it, which the lookup above doesn't tell from having none
+  } catch (error) {
+    unlessAbsent(error);
     throw new NotCovered(NO_COMMIT);
   }
+  throw new NotCovered("git can't read the last commit");
 }
 
 /**
@@ -190,7 +210,7 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
     const objects = join(scratch, "objects");
     mkdirSync(objects);
     const deadline = Date.now() + TOTAL_MS;
-    let config = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.safecrlf=false", "-c", "core.splitIndex=false"];
+    let config = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.safecrlf=false", "-c", "core.splitIndex=false", "-c", "core.quotePath=false"];
     let stores: NodeJS.ProcessEnv = {};
     const git: Git = (args, { input, max = LIST_BYTES, env = {}, complete = false } = {}) => {
       const command = args[0];
@@ -215,10 +235,10 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
         if (driver !== undefined) {
           throw new NotCovered(`${path} needs the Git filter ${driver}, which pair doesn't run (if you didn't change that file, run git status and it may clear)`);
         }
-        throw new NotCovered(`git ${command} failed${detail ? `: ${detail}` : ""}`);
+        throw new GitFailed(`git ${command} failed${detail ? `: ${detail}` : ""}`, result.status);
       }
       // Git also warns where it can't renew a split index's file times, as with .git read-only: that skips nothing.
-      const warning = complete ? result.stderr.toString("utf8").split("\n").find((line) => line.trim() && !line.includes("could not freshen shared index")) : undefined;
+      const warning = complete ? result.stderr.toString("utf8").split("\n").find((line) => line.trim() && !line.startsWith("warning: could not freshen shared index ")) : undefined;
       if (warning !== undefined) {
         throw new NotCovered(`git ${command} may have left files out: ${warning.trim().slice(0, 300)}`);
       }
@@ -232,8 +252,10 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
     try {
       drivers = splitNul(git(["config", "-z", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|process)$"]))
         .map((name) => name.toString("utf8").replace(/^filter\./, "").replace(/\.(clean|process)$/, ""));
-    } catch {
-      // none configured: git config exits with 1
+    } catch (error) {
+      if (!(error instanceof GitFailed && error.status === 1)) { // 1 means none are configured
+        throw error; // or git would run the ones pair doesn't know of
+      }
     }
     if (drivers.some((driver) => driver.includes("="))) {
       throw new NotCovered("a Git filter's name has a = in it, so pair can't turn it off");
@@ -275,8 +297,9 @@ export function withSnapshots<T>(root: string, ownDirs: string[], use: (snapshot
         }
       }
       const list = (items: Buffer[]): Buffer => Buffer.concat(items.flatMap((path) => [path, Buffer.from("\0")]));
-      git(["update-index", "--force-remove", "-z", "--stdin"], { env, input: list(gone) }); // without a look at the worktree
-      git(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { env, input: list(present) });
+      // `complete`: update-index only warns about a path Git refuses, such as one under git~1, and leaves it out.
+      git(["update-index", "--force-remove", "-z", "--stdin"], { env, input: list(gone), complete: true }); // without a look at the worktree
+      git(["update-index", "--add", "--remove", "--replace", "-z", "--stdin"], { env, input: list(present), complete: true });
       const id = (output: Buffer): string => output.toString("utf8").trim();
       return { tree: id(git(["write-tree"], { env })), base: id(git(["rev-parse", "--verify", `${head}^{tree}`])) };
     };
